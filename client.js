@@ -447,6 +447,9 @@ window.__ModuleLoader__.load({
         const [pending, setPending] = React.useState('')
         const [sent, setSent] = React.useState('')
         const [failure, setFailure] = React.useState('')
+        /* 同步闸门：pending 是 React 状态，要等下一次渲染才生效；
+           同一帧里连点或点+按键会双双通过判断，于是发出去两条。 */
+        const inFlight = React.useRef(false)
 
         // 这一轮自己的建议：起点 < seq <= 收尾。取不到就是没有，绝不回显上一轮。
         const payload = React.useMemo(() => {
@@ -483,14 +486,16 @@ window.__ModuleLoader__.load({
           if (payload !== null) rememberTail(sessionId, endSeq, payload)
         }, [payload, sessionId, endSeq])
 
-        if (resolved === null || resolved.actions.length === 0) return null
-        if (resolved.mode === 'latest' && latestEnd !== undefined && endSeq !== latestEnd) return null
-
-        const items = resolved.actions
+        /* 这张卡片是否真的会渲染。**必须在这里算出来**：
+           hook 不能放在下面那些 return null 之后——一旦某轮从"有建议"变成"没建议"，
+           hook 数量就变了，React 会抛 "Rendered fewer hooks than expected"。 */
+        const items = resolved === null ? [] : resolved.actions
+        const cardVisible = items.length > 0
+          && !(resolved.mode === 'latest' && latestEnd !== undefined && endSeq !== latestEnd)
 
         /* 点击与键盘共用同一条路径：shift=true 只填草稿，否则直接发送。 */
         const trigger = (item, shift) => {
-          if (pending !== '' || sent !== '') return
+          if (pending !== '' || sent !== '' || inFlight.current) return
           const text = item.prompt !== undefined ? item.prompt : item.label
           try {
             if (shift) {
@@ -498,17 +503,20 @@ window.__ModuleLoader__.load({
               return
             }
             setFailure('')
+            inFlight.current = true
             setPending(item.label)
             let attempt
             try {
               attempt = sendAsUser(ctx, sessionId, text)
             } catch (error) {
               setPending('')
+              inFlight.current = false
               setFailure(error instanceof Error ? error.message : String(error))
               return
             }
             // 只有真的提交成功才锁按钮；失败就把按钮释放，让用户能重试。
             attempt.then((result) => {
+              inFlight.current = false
               setPending('')
               if (result !== undefined && result !== null && result.ok === true) {
                 setSent(item.label)
@@ -516,10 +524,12 @@ window.__ModuleLoader__.load({
               }
               setFailure(String(result === undefined || result === null ? 'submit failed' : result.error ?? 'submit failed'))
             }).catch((error) => {
+              inFlight.current = false
               setPending('')
               setFailure(error instanceof Error ? error.message : String(error))
             })
           } catch (error) {
+            inFlight.current = false
             setPending('')
             setFailure(error instanceof Error ? error.message : String(error))
           }
@@ -554,6 +564,7 @@ window.__ModuleLoader__.load({
            **必须挂在 document 上**：用户光标在输入框里，键盘事件从输入框冒泡到
            document，永远不会经过这张卡片——挂在容器 div 上等于永远收不到。 */
         React.useEffect(() => {
+          if (!cardVisible) return undefined
           const onKey = (event) => {
             if (event === null || event === undefined) return
             if (event.altKey !== true || event.repeat === true) return
@@ -566,7 +577,10 @@ window.__ModuleLoader__.load({
           }
           window.addEventListener('keydown', onKey, true)
           return () => window.removeEventListener('keydown', onKey, true)
-        }, [items, pending, sent])
+        }, [cardVisible, items, pending, sent])
+
+        if (!cardVisible) return null
+
         const stale = resolved.stale === true
 
         return h('div', {

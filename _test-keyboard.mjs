@@ -30,6 +30,7 @@ const React = {
     return [value, () => {}]
   },
   useEffect: (fn) => { fn() },
+  useRef: (value) => ({ current: value ?? null }),
   useSyncExternalStore: (_sub, get) => get(),
 }
 
@@ -179,6 +180,16 @@ const key = (k, { alt = true, shift = false } = {}) => ({
   assert.deepEqual(calls.setDraft, [], '越界与非 Alt 不得写草稿')
   assert.equal(calls.submit, 0, '越界与非 Alt 不得提交')
   console.log('OK  越界与非 Alt：不动作')
+}
+
+// 7) 同一帧内连按两次 Alt+1（此时 pending 还没刷新）也只能发一条
+{
+  const tree = render()
+  const before = calls.submit
+  press(key('1'))
+  press(key('1'))
+  assert.equal(calls.submit - before, 1, '同一帧连按两次只能提交一次，实际 ' + (calls.submit - before))
+  console.log('OK  同一帧连按两次：只提交一次')
 }
 
 console.log('\nkeyboard e2e checks passed')

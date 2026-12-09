@@ -13,6 +13,7 @@ const React = {
   useMemo: (fn) => fn(),
   useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
   useEffect: (fn) => { fn() },
+  useRef: (value) => ({ current: value ?? null }),
   useSyncExternalStore: (_sub, get) => get(),
 }
 
