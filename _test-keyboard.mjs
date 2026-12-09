@@ -192,4 +192,15 @@ const key = (k, { alt = true, shift = false } = {}) => ({
   console.log('OK  同一帧连按两次：只提交一次')
 }
 
+// 8) 宿主/输入法已经处理过的事件，不重复抢
+{
+  const tree = render()
+  const before = calls.setDraft.length
+  press({ key: '1', altKey: true, shiftKey: false, defaultPrevented: true, preventDefault: () => {} })
+  press({ key: '1', altKey: true, shiftKey: false, isComposing: true, preventDefault: () => {} })
+  assert.equal(calls.setDraft.length, before, '已被处理或输入法组合中不得再发')
+  assert.equal(calls.submit, 0, '这两种情况都不得提交')
+  console.log('OK  已被处理 / 输入法组合中：不动作')
+}
+
 console.log('\nkeyboard e2e checks passed')

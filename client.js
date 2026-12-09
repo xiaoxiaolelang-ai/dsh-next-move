@@ -383,7 +383,7 @@ window.__ModuleLoader__.load({
       /* 弱档（stop）：4% 底 + 次级文字；不再完全透明，能看出是一张可点的卡。 */
       '.dns-btn[data-tier="weak"]{background:color-mix(in srgb,var(--dsw-alias-label-primary,#1a1a1a) 5%,transparent);color:var(--dsw-alias-label-secondary,#6b6f76)}',
       '@media (hover:hover){.dns-btn[data-tier="weak"]:hover{background:color-mix(in srgb,var(--dsw-alias-label-primary,#1a1a1a) 9%,transparent);color:var(--dsw-alias-label-primary,#1a1a1a)}}',
-      '.dns-label{flex:1;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}',
+      '.dns-label{min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}',
       /* 标签与理由排成一列；没有理由时行为与原来一致（只有一行）。 */
       '.dns-copy{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}',
       '.dns-why{font-size:11px;line-height:1.35;color:var(--dsw-alias-label-secondary,#6b6f76);overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical;display:-webkit-box;word-break:break-word}',
@@ -405,6 +405,14 @@ window.__ModuleLoader__.load({
           return undefined
         }
       } catch {}
+      /* 已有一份就复用：热重载时反复注入会叠出多个 <style>，样式越叠越多。 */
+      const existing = typeof document.querySelector === 'function'
+        ? document.querySelector('style[data-dsh-next-steps="styles"]')
+        : null
+      if (existing !== null && existing !== undefined) {
+        if (existing.textContent !== CSS) existing.textContent = CSS
+        return undefined
+      }
       const tag = document.createElement('style')
       tag.dataset.dshNextSteps = 'styles'
       tag.textContent = CSS
@@ -577,6 +585,8 @@ window.__ModuleLoader__.load({
           const onKey = (event) => {
             if (event === null || event === undefined) return
             if (event.altKey !== true || event.repeat === true) return
+            /* 宿主或输入法已经处理过（preventDefault / 组合中）就别再抢一次。 */
+            if (event.defaultPrevented === true || event.isComposing === true) return
             const digit = digitOf(event)
             if (digit === null || digit < 1 || digit > items.length) return
             if (typeof event.preventDefault === 'function') event.preventDefault()
