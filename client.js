@@ -384,6 +384,14 @@ window.__ModuleLoader__.load({
       '.dns-btn[data-tier="weak"]{background:color-mix(in srgb,var(--dsw-alias-label-primary,#1a1a1a) 5%,transparent);color:var(--dsw-alias-label-secondary,#6b6f76)}',
       '@media (hover:hover){.dns-btn[data-tier="weak"]:hover{background:color-mix(in srgb,var(--dsw-alias-label-primary,#1a1a1a) 9%,transparent);color:var(--dsw-alias-label-primary,#1a1a1a)}}',
       '.dns-label{flex:1;min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}',
+      /* 标签与理由排成一列；没有理由时行为与原来一致（只有一行）。 */
+      '.dns-copy{display:flex;flex-direction:column;gap:2px;flex:1;min-width:0}',
+      '.dns-why{font-size:11px;line-height:1.35;color:var(--dsw-alias-label-secondary,#6b6f76);overflow:hidden;-webkit-line-clamp:2;-webkit-box-orient:vertical;display:-webkit-box;word-break:break-word}',
+      /* 已发送：整颗按钮沉下去，和「可点」明确区分。 */
+      '.dns-btn[data-state="sent"]{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dsw-alias-label-primary,#1a1a1a) 8%,transparent);color:var(--dsw-alias-label-secondary,#6b6f76)}',
+      /* 回落卡片：整组降不透明度，并在上方给一条来源说明。 */
+      '.dns-root[data-stale="1"] .dns-grid{opacity:.72}',
+      '.dns-stale{align-self:flex-start;margin:0 0 6px 2px;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:10px;letter-spacing:.08em;color:var(--dsw-alias-label-caption,#8a919c)}',
       '.dns-error{grid-column:1/-1;margin:0;color:var(--dsw-alias-state-error-primary,#c0392b);font-size:12px;line-height:1.6;word-break:break-word}',
       '@media (prefers-reduced-motion:reduce){.dns-btn{transition:none}}',
     ].join('')
@@ -552,8 +560,9 @@ window.__ModuleLoader__.load({
               : t('hint'),
             onClick: (event) => trigger(item, event !== null && event !== undefined && event.shiftKey === true),
           },
-            h('span', { className: 'dns-label' }, item.label),
-            item.why === undefined ? null : h('span', { className: 'dns-why' }, item.why))
+            h('span', { className: 'dns-copy' },
+              h('span', { className: 'dns-label' }, item.label),
+              item.why === undefined ? null : h('span', { className: 'dns-why' }, item.why)))
         })
 
         if (failure !== '') {

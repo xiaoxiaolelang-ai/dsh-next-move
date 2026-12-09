@@ -72,8 +72,15 @@ function labelsOf(tree) {
   if (!tree) return null
   const grid = tree.children.find((c) => c && c.props && c.props.className === 'dns-grid')
   if (!grid) return null
+  /* 结构：button > .dns-copy > (.dns-label, .dns-why?) —— 理由小字是可选第二行 */
+  const labelIn = (button) => {
+    const copy = button.children.find((child) => child && child.props && child.props.className === 'dns-copy')
+    const scope = copy === undefined ? button : copy
+    const label = scope.children.find((child) => child && child.props && child.props.className === 'dns-label')
+    return label === undefined ? null : label.children[0]
+  }
   return grid.children.filter((c) => c && c.type === 'button')
-    .map((c) => ({ label: c.children[0].children[0], tier: c.props['data-tier'], span: c.props.style?.gridColumn ?? null }))
+    .map((c) => ({ label: labelIn(c), tier: c.props['data-tier'], span: c.props.style?.gridColumn ?? null }))
 }
 const turnA = { start: { seq: 10 }, end: { seq: 20 } }
 const turnB = { start: { seq: 20 }, end: { seq: 40 } }
