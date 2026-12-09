@@ -461,9 +461,10 @@ window.__ModuleLoader__.load({
           () => (payload === null ? recallTail(sessionId, endSeq) : null),
           [payload, sessionId, endSeq],
         )
-        /* 本轮没有建议时回落到"该会话最近一轮的建议"，并打上 stale 标记。
-           绝不偷偷当成这一轮的：界面会显示「上轮建议」，用户点开前就知道来源。 */
-        const previous = payload === null && stored === null && typeof endSeq === 'number'
+        /* 本轮没有建议时回落到"该会话上一轮的建议"，并打上 stale 标记。
+           只在**最新一轮**回落：历史轮次本就该是空的，给它补一张卡会让旧对话里凭空多出按钮。 */
+        const isLatestTurn = typeof endSeq === 'number' && endSeq === latestEnd
+        const previous = payload === null && stored === null && isLatestTurn
           ? recallTail(sessionId, latestTailBefore(sessionId, endSeq))
           : null
         const resolved = payload ?? stored ?? ((index.length === 0 || unattributable) && endSeq !== undefined && endSeq === latestEnd
@@ -559,6 +560,7 @@ window.__ModuleLoader__.load({
           onKeyDown,
           tabIndex: -1,
         },
+          stale ? h('span', { className: 'dns-stale' }, t('staleLabel')) : null,
           h('div', { className: 'dns-grid' }, children))
       }
     }

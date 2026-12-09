@@ -98,6 +98,17 @@ const cTree = settled({ sessionId: 's', seq: 60, turn: turnC, useChat: (sel) => 
 assert.ok(cTree !== null, 'C 轮必须仍能看到建议（回落上一轮）')
 assert.equal(cTree.props['data-stale'], '1', '回落时必须打上 stale 标记')
 assert.deepEqual(labelsOf(cTree).map((x) => x.label), ['B1', 'B2', 'B3'], '回落的正是上一轮那三条')
+{
+  const flat = []
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    flat.push(node)
+    for (const child of Array.isArray(node.children) ? node.children : []) walk(child)
+  }
+  walk(cTree)
+  const badge = flat.filter((n) => n.props !== undefined && n.props.className === 'dns-stale')
+  assert.equal(badge.length, 1, '回落卡片必须带「上轮建议」标签，实际 ' + badge.length)
+}
 console.log('OK  C 轮（没调用工具）：回落上一轮并标记 stale')
 
 // 4) latest 模式：历史轮次不渲染
@@ -230,6 +241,24 @@ console.log('OK  写入去重：内容没变就不写盘')
   try { tree.props.onKeyDown(fakeEvent('2', true)) } catch {}
   assert.ok(prevented >= 1, 'Alt+数字必须 preventDefault')
   console.log('OK  键盘：Alt+数字命中，越界与非 Alt 不动作')
+}
+
+// 11) 历史轮次不许回落：本回合自己没有建议、且更早的轮次有建议时，也不能补卡
+{
+  // 建议出现在很早的一轮（seq 10..20），后面两轮都没有建议
+  const snapHist = mk([[20, [{ angle: 'standard', label: 'H1' }]]])
+  // 先让最早那轮真的渲染一次（把建议写进轮次记忆），再挂最新一轮（200），
+  // 最后渲染中间一轮（120）—— 只有这样才会踩到"回落"这条路径。
+  settled({ sessionId: 'h', seq: 20, turn: turnA, useChat: (sel) => sel(snapHist) })
+  settled({ sessionId: 'h', seq: 200, turn: { start: { seq: 150 }, end: { seq: 200 } }, useChat: (sel) => sel(snapHist) })
+  const historical = settled({
+    sessionId: 'h',
+    seq: 120,
+    turn: { start: { seq: 100 }, end: { seq: 120 } },
+    useChat: (sel) => sel(snapHist),
+  })
+  assert.equal(historical, null, '历史轮次没有建议时必须为空，不能回落到上一条')
+  console.log('OK  历史轮次不许回落')
 }
 
 console.log('\nall checks passed')
