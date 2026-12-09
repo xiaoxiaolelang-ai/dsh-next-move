@@ -262,6 +262,14 @@ window.__ModuleLoader__.load({
      * 提交与填入
      * ------------------------------------------------------------------ */
 
+    /** 取 Alt+数字对应的序号：优先 event.key，回退 event.code（部分布局下 Alt+数字的 key 不是数字）。 */
+    function digitOf(event) {
+      const fromKey = Number.parseInt(String(event.key ?? ''), 10)
+      if (Number.isInteger(fromKey) && fromKey >= 1 && fromKey <= 9) return fromKey
+      const byCode = /^(?:Digit|Numpad)([1-9])$/.exec(String(event.code ?? ''))
+      return byCode === null ? null : Number.parseInt(byCode[1], 10)
+    }
+
     function composerShell(ctx, sessionId) {
       try {
         const conversation = ctx.get('conversation')
@@ -479,6 +487,44 @@ window.__ModuleLoader__.load({
         if (resolved.mode === 'latest' && latestEnd !== undefined && endSeq !== latestEnd) return null
 
         const items = resolved.actions
+
+        /* 点击与键盘共用同一条路径：shift=true 只填草稿，否则直接发送。 */
+        const trigger = (item, shift) => {
+          if (pending !== '' || sent !== '') return
+          const text = item.prompt !== undefined ? item.prompt : item.label
+          try {
+            if (shift) {
+              fillComposer(ctx, sessionId, text)
+              return
+            }
+            setFailure('')
+            setPending(item.label)
+            let attempt
+            try {
+              attempt = sendAsUser(ctx, sessionId, text)
+            } catch (error) {
+              setPending('')
+              setFailure(error instanceof Error ? error.message : String(error))
+              return
+            }
+            // 只有真的提交成功才锁按钮；失败就把按钮释放，让用户能重试。
+            attempt.then((result) => {
+              setPending('')
+              if (result !== undefined && result !== null && result.ok === true) {
+                setSent(item.label)
+                return
+              }
+              setFailure(String(result === undefined || result === null ? 'submit failed' : result.error ?? 'submit failed'))
+            }).catch((error) => {
+              setPending('')
+              setFailure(error instanceof Error ? error.message : String(error))
+            })
+          } catch (error) {
+            setPending('')
+            setFailure(error instanceof Error ? error.message : String(error))
+          }
+        }
+
         const children = items.map((item, position) => {
           const tier = item.recommended === true ? VISIBLE_TIERS.rec : item.angle === 'stop' ? VISIBLE_TIERS.weak : VISIBLE_TIERS.normal
           const span = items.length === 1 || (items.length === 3 && position === 2)
@@ -494,41 +540,7 @@ window.__ModuleLoader__.load({
             title: item.prompt !== undefined && item.prompt !== item.label
               ? item.prompt + String.fromCharCode(10) + t('hint')
               : t('hint'),
-            onClick: (event) => {
-              if (pending !== '' || sent !== '') return
-              const text = item.prompt !== undefined ? item.prompt : item.label
-              try {
-                if (event.shiftKey) {
-                  fillComposer(ctx, sessionId, text)
-                  return
-                }
-                setFailure('')
-                setPending(item.label)
-                let attempt
-                try {
-                  attempt = sendAsUser(ctx, sessionId, text)
-                } catch (error) {
-                  setPending('')
-                  setFailure(error instanceof Error ? error.message : String(error))
-                  return
-                }
-                // 只有真的提交成功才锁按钮；失败就把按钮释放，让用户能重试。
-                attempt.then((result) => {
-                  setPending('')
-                  if (result !== undefined && result !== null && result.ok === true) {
-                    setSent(item.label)
-                    return
-                  }
-                  setFailure(String(result === undefined || result === null ? 'submit failed' : result.error ?? 'submit failed'))
-                }).catch((error) => {
-                  setPending('')
-                  setFailure(error instanceof Error ? error.message : String(error))
-                })
-              } catch (error) {
-                setPending('')
-                setFailure(error instanceof Error ? error.message : String(error))
-              }
-            },
+            onClick: (event) => trigger(item, event !== null && event !== undefined && event.shiftKey === true),
           },
             h('span', { className: 'dns-label' }, item.label),
             item.why === undefined ? null : h('span', { className: 'dns-why' }, item.why))
@@ -538,17 +550,23 @@ window.__ModuleLoader__.load({
           children.push(h('p', { key: 'failure', className: 'dns-error' }, `${t('sendFailed')}${failure}`))
         }
 
-        /* Alt+1..4 发送对应项，Alt+Shift+1..4 只填草稿；与点击的 Shift 语义一致。 */
-        const onKeyDown = (event) => {
-          if (event === null || typeof event !== 'object') return
-          if (event.altKey !== true) return
-          const digit = Number.parseInt(String(event.key ?? ''), 10)
-          if (!Number.isInteger(digit) || digit < 1 || digit > items.length) return
-          if (typeof event.preventDefault === 'function') event.preventDefault()
-          const button = children[digit - 1]
-          if (button === undefined || button.props.disabled === true) return
-          button.props.onClick({ shiftKey: event.shiftKey === true })
-        }
+        /* Alt+1..4 发送对应项，Alt+Shift+1..4 只填草稿；与点击的 Shift 语义一致。
+           **必须挂在 document 上**：用户光标在输入框里，键盘事件从输入框冒泡到
+           document，永远不会经过这张卡片——挂在容器 div 上等于永远收不到。 */
+        React.useEffect(() => {
+          const onKey = (event) => {
+            if (event === null || event === undefined) return
+            if (event.altKey !== true || event.repeat === true) return
+            const digit = digitOf(event)
+            if (digit === null || digit < 1 || digit > items.length) return
+            if (typeof event.preventDefault === 'function') event.preventDefault()
+            const target = items[digit - 1]
+            if (target === undefined) return
+            trigger(target, event.shiftKey === true)
+          }
+          window.addEventListener('keydown', onKey, true)
+          return () => window.removeEventListener('keydown', onKey, true)
+        }, [items, pending, sent])
         const stale = resolved.stale === true
 
         return h('div', {
@@ -557,8 +575,6 @@ window.__ModuleLoader__.load({
           'data-stale': stale ? '1' : undefined,
           role: 'group',
           'aria-label': t('group.label'),
-          onKeyDown,
-          tabIndex: -1,
         },
           stale ? h('span', { className: 'dns-stale' }, t('staleLabel')) : null,
           h('div', { className: 'dns-grid' }, children))

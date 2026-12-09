@@ -44,6 +44,8 @@ const React = {
 let captured = null
 const timers = []
 globalThis.window = {
+  addEventListener: () => {},
+  removeEventListener: () => {},
   __ModuleLoader__: { load: (entry) => { captured = entry } },
   setTimeout: (fn) => { timers.push(fn); return timers.length },
   localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },

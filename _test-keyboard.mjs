@@ -35,8 +35,16 @@ const React = {
 
 let captured = null
 const memory = new Map()
+/* 记录 keydown 监听：真实界面里光标在输入框，事件只能由 document 上的监听收到 */
+const keyListeners = []
 globalThis.window = {
   __ModuleLoader__: { load: (entry) => { captured = entry } },
+  addEventListener: (type, fn) => { if (type === 'keydown') keyListeners.push(fn) },
+  removeEventListener: (type, fn) => {
+    if (type !== 'keydown') return
+    const index = keyListeners.indexOf(fn)
+    if (index >= 0) keyListeners.splice(index, 1)
+  },
   // 同步执行定时器：sendAsUser 的"等草稿落定再提交"因此能在一次调用内跑完
   setTimeout: (fn) => { fn(); return 0 },
   clearTimeout: () => {},
@@ -89,7 +97,14 @@ const store = new Map([['n40', payload(40, [
 ])]])
 const snapshot = { order: ['n40'], nodes: store, useChat: (sel) => sel({ order: ['n40'], nodes: store }) }
 
+/* 模拟"焦点在输入框、事件从 document 派发"：只经过文档级监听，不碰组件 props */
+function press(event) {
+  assert.ok(keyListeners.length > 0, '必须注册了文档级 keydown 监听')
+  for (const fn of keyListeners) fn(event)
+}
+
 function render(seeds = new Map()) {
+  keyListeners.length = 0
   seed = seeds
   stateIndex = 0
   draft = ''
@@ -111,8 +126,8 @@ const key = (k, { alt = true, shift = false } = {}) => ({
 // 1) Alt+1：写入第 1 条的 prompt 并提交
 {
   const tree = render()
-  assert.equal(typeof tree.props.onKeyDown, 'function', '容器必须挂 onKeyDown')
-  tree.props.onKeyDown(key('1'))
+  assert.equal(typeof tree.props.onKeyDown, 'undefined', '键盘不能挂在容器上（挂在那里永远收不到事件）')
+  press(key('1'))
   assert.deepEqual(calls.setDraft, ['发送一号'], 'Alt+1 必须把第 1 条的 prompt 写进输入框')
   assert.equal(calls.submit, 1, 'Alt+1 必须提交一次')
   console.log('OK  Alt+1 真的发送第 1 条：', JSON.stringify(calls.setDraft), 'submit', calls.submit)
@@ -121,7 +136,7 @@ const key = (k, { alt = true, shift = false } = {}) => ({
 // 2) Alt+Shift+2：只填草稿，不提交
 {
   const tree = render()
-  tree.props.onKeyDown(key('2', { shift: true }))
+  press(key('2', { shift: true }))
   assert.deepEqual(calls.setDraft, ['发送二号'], 'Alt+Shift+2 必须把第 2 条写进输入框')
   assert.equal(calls.submit, 0, 'Alt+Shift+2 绝不能提交')
   console.log('OK  Alt+Shift+2 只填草稿：', JSON.stringify(calls.setDraft), 'submit', calls.submit)
@@ -131,7 +146,7 @@ const key = (k, { alt = true, shift = false } = {}) => ({
 {
   const tree = render()
   draft = '我已经打了半句'
-  tree.props.onKeyDown(key('2', { shift: true }))
+  press(key('2', { shift: true }))
   assert.equal(calls.setDraft[0], '我已经打了半句\n发送二号', '填草稿必须追加，不能覆盖已有内容')
   assert.equal(calls.submit, 0, '追加也不提交')
   console.log('OK  已有草稿时追加而非覆盖')
@@ -140,8 +155,8 @@ const key = (k, { alt = true, shift = false } = {}) => ({
 // 3) 发送中（pending 有值）：再按键不得产生副作用
 {
   const tree = render(new Map([[0, '一号']]))
-  tree.props.onKeyDown(key('1'))
-  tree.props.onKeyDown(key('2', { shift: true }))
+  press(key('1'))
+  press(key('2', { shift: true }))
   assert.deepEqual(calls.setDraft, [], '发送中不得再写草稿')
   assert.equal(calls.submit, 0, '发送中不得再提交')
   console.log('OK  发送中：按键无副作用')
@@ -150,7 +165,7 @@ const key = (k, { alt = true, shift = false } = {}) => ({
 // 3b) 已发送（sent 有值）：同样不得再动作
 {
   const tree = render(new Map([[1, '一号']]))
-  tree.props.onKeyDown(key('1'))
+  press(key('1'))
   assert.deepEqual(calls.setDraft, [], '已发送后不得再写草稿')
   assert.equal(calls.submit, 0, '已发送后不得再提交')
   console.log('OK  已发送：按键无副作用')
@@ -159,8 +174,8 @@ const key = (k, { alt = true, shift = false } = {}) => ({
 // 4) 越界与非 Alt：不写草稿、不提交
 {
   const tree = render()
-  tree.props.onKeyDown(key('9'))
-  tree.props.onKeyDown(key('1', { alt: false }))
+  press(key('9'))
+  press(key('1', { alt: false }))
   assert.deepEqual(calls.setDraft, [], '越界与非 Alt 不得写草稿')
   assert.equal(calls.submit, 0, '越界与非 Alt 不得提交')
   console.log('OK  越界与非 Alt：不动作')

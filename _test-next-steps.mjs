@@ -19,8 +19,15 @@ const React = {
 let captured = null
 const memory = new Map()
 const memoryWrites = { count: 0 }
+const keyListeners = []
 globalThis.window = {
   __ModuleLoader__: { load: (entry) => { captured = entry } },
+  addEventListener: (type, fn) => { if (type === 'keydown') keyListeners.push(fn) },
+  removeEventListener: (type, fn) => {
+    if (type !== 'keydown') return
+    const i = keyListeners.indexOf(fn)
+    if (i >= 0) keyListeners.splice(i, 1)
+  },
   setTimeout: () => 0,
   localStorage: {
     getItem: (key) => (memory.has(key) ? memory.get(key) : null),
@@ -223,8 +230,8 @@ console.log('OK  写入去重：内容没变就不写盘')
     { angle: 'cautious', label: 'K2' },
   ]]])
   const tree = settled({ sessionId: 'k', seq: 100, turn: turnB, useChat: (sel) => sel(snapKeys) })
-  assert.equal(typeof tree.props.onKeyDown, 'function', '容器必须挂 onKeyDown')
-  assert.equal(tree.props.tabIndex, -1, '容器本身不抢焦点')
+  assert.equal(typeof tree.props.onKeyDown, 'undefined', '键盘不能挂在容器上（收不到事件）')
+  assert.ok(keyListeners.length > 0, '必须注册文档级 keydown 监听')
 
   let prevented = 0
   const fakeEvent = (key, altKey, shiftKey = false) => ({
@@ -232,15 +239,15 @@ console.log('OK  写入去重：内容没变就不写盘')
     preventDefault: () => { prevented += 1 },
   })
   // 非 Alt：不拦截
-  assert.doesNotThrow(() => tree.props.onKeyDown(fakeEvent('1', false)), '非 Alt 不应抛错')
+  assert.doesNotThrow(() => { for (const fn of keyListeners) fn(fakeEvent('1', false)) }, '非 Alt 不应抛错')
   assert.equal(prevented, 0, '非 Alt 不应 preventDefault')
   // 越界：不拦截
-  assert.doesNotThrow(() => tree.props.onKeyDown(fakeEvent('9', true)), '越界不应抛错')
+  assert.doesNotThrow(() => { for (const fn of keyListeners) fn(fakeEvent('9', true)) }, '越界不应抛错')
   assert.equal(prevented, 0, '越界不应 preventDefault')
-  // Alt+2：命中第二条，先 preventDefault（真正的发送在按钮上，测试环境会失败但不该崩）
-  try { tree.props.onKeyDown(fakeEvent('2', true)) } catch {}
+  // Alt+2：命中第二条，先 preventDefault（真正的发送由 _test-keyboard.mjs 端到端覆盖）
+  try { for (const fn of keyListeners) fn(fakeEvent('2', true)) } catch {}
   assert.ok(prevented >= 1, 'Alt+数字必须 preventDefault')
-  console.log('OK  键盘：Alt+数字命中，越界与非 Alt 不动作')
+  console.log('OK  键盘：文档级监听 + Alt+数字命中，越界与非 Alt 不动作')
 }
 
 // 11) 历史轮次不许回落：本回合自己没有建议、且更早的轮次有建议时，也不能补卡
