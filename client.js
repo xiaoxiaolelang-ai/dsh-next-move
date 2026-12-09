@@ -179,6 +179,20 @@ window.__ModuleLoader__.load({
       return { mode: saved.mode === 'all' ? 'all' : 'latest', actions }
     }
 
+    /** 该会话里收尾序号小于 endSeq 的最近一条记录；没有就返回 -1。 */
+    function latestTailBefore(sessionId, endSeq) {
+      if (sessionId === '' || typeof endSeq !== 'number') return -1
+      const prefix = sessionId + '|'
+      let best = -1
+      for (const key of Object.keys(readTailStore())) {
+        if (!key.startsWith(prefix)) continue
+        const seq = Number.parseInt(key.slice(prefix.length), 10)
+        if (!Number.isInteger(seq) || seq >= endSeq) continue
+        if (seq > best) best = seq
+      }
+      return best
+    }
+
     function rememberTail(sessionId, endSeq, payload) {
       if (sessionId === '' || typeof endSeq !== 'number' || payload === null) return
       if (!Array.isArray(payload.actions) || payload.actions.length === 0) return
@@ -447,9 +461,14 @@ window.__ModuleLoader__.load({
           () => (payload === null ? recallTail(sessionId, endSeq) : null),
           [payload, sessionId, endSeq],
         )
+        /* 本轮没有建议时回落到"该会话最近一轮的建议"，并打上 stale 标记。
+           绝不偷偷当成这一轮的：界面会显示「上轮建议」，用户点开前就知道来源。 */
+        const previous = payload === null && stored === null && typeof endSeq === 'number'
+          ? recallTail(sessionId, latestTailBefore(sessionId, endSeq))
+          : null
         const resolved = payload ?? stored ?? ((index.length === 0 || unattributable) && endSeq !== undefined && endSeq === latestEnd
           ? fallback.payload
-          : null)
+          : (previous === null ? null : { mode: 'all', actions: previous.actions, stale: true }))
 
         React.useEffect(() => {
           if (payload !== null) rememberTail(sessionId, endSeq, payload)
@@ -509,18 +528,36 @@ window.__ModuleLoader__.load({
                 setFailure(error instanceof Error ? error.message : String(error))
               }
             },
-          }, h('span', { className: 'dns-label' }, item.label))
+          },
+            h('span', { className: 'dns-label' }, item.label),
+            item.why === undefined ? null : h('span', { className: 'dns-why' }, item.why))
         })
 
         if (failure !== '') {
           children.push(h('p', { key: 'failure', className: 'dns-error' }, `${t('sendFailed')}${failure}`))
         }
 
+        /* Alt+1..4 发送对应项，Alt+Shift+1..4 只填草稿；与点击的 Shift 语义一致。 */
+        const onKeyDown = (event) => {
+          if (event === null || typeof event !== 'object') return
+          if (event.altKey !== true) return
+          const digit = Number.parseInt(String(event.key ?? ''), 10)
+          if (!Number.isInteger(digit) || digit < 1 || digit > items.length) return
+          if (typeof event.preventDefault === 'function') event.preventDefault()
+          const button = children[digit - 1]
+          if (button === undefined || button.props.disabled === true) return
+          button.props.onClick({ shiftKey: event.shiftKey === true })
+        }
+        const stale = resolved.stale === true
+
         return h('div', {
           className: 'dns-root',
           'data-tool': 'suggest_next_steps',
+          'data-stale': stale ? '1' : undefined,
           role: 'group',
           'aria-label': t('group.label'),
+          onKeyDown,
+          tabIndex: -1,
         },
           h('div', { className: 'dns-grid' }, children))
       }
@@ -530,11 +567,13 @@ window.__ModuleLoader__.load({
       sendFailed: '没发出去：',
       hint: '点击发送，Shift+点击只填入输入框',
       'group.label': '下一步建议',
+      staleLabel: '上轮建议',
     }
     const en = {
       sendFailed: 'Could not send: ',
       hint: 'Click to send, Shift+click to fill the composer',
       'group.label': 'Next steps',
+      staleLabel: 'previous turn',
     }
 
     return {

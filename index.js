@@ -16,6 +16,8 @@ const inject = ['tools']
 const MARKER = 'dsh-next-move/v1'
 const ANGLES = ['cautious', 'standard', 'bold', 'alternative', 'stop']
 const MAX_ACTIONS = 4
+/** 理由小字最多 40 字：再多会挤压按钮文字，反而不易扫读。 */
+const WHY_MAX = 40
 
 const description = [
   'Show the user up to four clickable next-step suggestions under your reply.',
@@ -86,6 +88,9 @@ function normalizeActions(raw, max) {
     const item = { angle, label }
     const prompt = typeof candidate.prompt === 'string' ? candidate.prompt.trim() : ''
     if (prompt !== '') item.prompt = prompt
+    /* 一行理由：说清"为什么该这么做"，比塞进按钮文字更省空间。超长截断。 */
+    const why = typeof candidate.why === 'string' ? candidate.why.trim() : ''
+    if (why !== '') item.why = why.length > WHY_MAX ? why.slice(0, WHY_MAX - 1) + '…' : why
     if (candidate.recommended === true && !recommended) {
       item.recommended = true
       recommended = true
@@ -147,7 +152,7 @@ function apply(ctx, config) {
             // 这一段只给客户端读：插件配置在客户端拿不到，上限与模式跟着这份算好的
             // 结果一起送达，规则因此只有一份。用户看不见——工具卡片被客户端接管。
             type: 'text',
-            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.21', mode: history, actions }),
+            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.22', mode: history, actions }),
           },
         ]
       },

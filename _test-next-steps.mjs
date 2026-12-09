@@ -93,9 +93,12 @@ assert.deepEqual(labelsB, [
 ], 'B 轮只显示自己的三条，stop 弱档独占末行')
 console.log('OK  B 轮:', JSON.stringify(labelsB))
 
-// 3) C 轮没调用工具 → 无按钮，不回显上一轮
-assert.equal(settled({ sessionId: 's', seq: 60, turn: turnC, useChat: (sel) => sel(snapB) }), null, 'C 轮无建议')
-console.log('OK  C 轮（没调用工具）：null')
+// 3) C 轮没调用工具 → 回落到上一轮，并标记为"上轮建议"
+const cTree = settled({ sessionId: 's', seq: 60, turn: turnC, useChat: (sel) => sel(snapB) })
+assert.ok(cTree !== null, 'C 轮必须仍能看到建议（回落上一轮）')
+assert.equal(cTree.props['data-stale'], '1', '回落时必须打上 stale 标记')
+assert.deepEqual(labelsOf(cTree).map((x) => x.label), ['B1', 'B2', 'B3'], '回落的正是上一轮那三条')
+console.log('OK  C 轮（没调用工具）：回落上一轮并标记 stale')
 
 // 4) latest 模式：历史轮次不渲染
 assert.equal(settled({ sessionId: 's', seq: 20, turn: turnA, useChat: (sel) => sel(snapB) }), null, 'latest 模式隐藏历史轮')
@@ -178,5 +181,55 @@ renderDup()
 renderDup()
 assert.equal(memoryWrites.count, afterFirst, '同一轮重复渲染不得重复写 localStorage')
 console.log('OK  写入去重：内容没变就不写盘')
+
+// 9) why 小字：有 why 渲染第二行，没有就不占位
+{
+  const snapWhy = mk([[
+    70,
+    [
+      { angle: 'standard', label: '带理由', why: '先确认失败原因再改' },
+      { angle: 'cautious', label: '无理由' },
+    ],
+  ]])
+  const tree = settled({ sessionId: 'w', seq: 80, turn: turnB, useChat: (sel) => sel(snapWhy) })
+  const flat = []
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return
+    flat.push(node)
+    for (const child of Array.isArray(node.children) ? node.children : []) walk(child)
+  }
+  walk(tree)
+  const whys = flat.filter((n) => n.props !== undefined && n.props.className === 'dns-why')
+  assert.equal(whys.length, 1, '只有带 why 的那条渲染小字，实际 ' + whys.length)
+  assert.equal(whys[0].children.join(''), '先确认失败原因再改', 'why 文本要原样渲染')
+  console.log('OK  why 小字：只渲染有理由的那条')
+}
+
+// 10) 键盘：容器带 onKeyDown，Alt+数字命中、越界与非 Alt 不动作
+{
+  const snapKeys = mk([[90, [
+    { angle: 'standard', label: 'K1' },
+    { angle: 'cautious', label: 'K2' },
+  ]]])
+  const tree = settled({ sessionId: 'k', seq: 100, turn: turnB, useChat: (sel) => sel(snapKeys) })
+  assert.equal(typeof tree.props.onKeyDown, 'function', '容器必须挂 onKeyDown')
+  assert.equal(tree.props.tabIndex, -1, '容器本身不抢焦点')
+
+  let prevented = 0
+  const fakeEvent = (key, altKey, shiftKey = false) => ({
+    key, altKey, shiftKey,
+    preventDefault: () => { prevented += 1 },
+  })
+  // 非 Alt：不拦截
+  assert.doesNotThrow(() => tree.props.onKeyDown(fakeEvent('1', false)), '非 Alt 不应抛错')
+  assert.equal(prevented, 0, '非 Alt 不应 preventDefault')
+  // 越界：不拦截
+  assert.doesNotThrow(() => tree.props.onKeyDown(fakeEvent('9', true)), '越界不应抛错')
+  assert.equal(prevented, 0, '越界不应 preventDefault')
+  // Alt+2：命中第二条，先 preventDefault（真正的发送在按钮上，测试环境会失败但不该崩）
+  try { tree.props.onKeyDown(fakeEvent('2', true)) } catch {}
+  assert.ok(prevented >= 1, 'Alt+数字必须 preventDefault')
+  console.log('OK  键盘：Alt+数字命中，越界与非 Alt 不动作')
+}
 
 console.log('\nall checks passed')
