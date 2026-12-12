@@ -5,3 +5,5 @@
         maxActions: 4
         history: latest
         prompt: always
+        fallback: generic
+        auto: true

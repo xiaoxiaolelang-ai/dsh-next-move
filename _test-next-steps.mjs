@@ -58,8 +58,8 @@ mod.apply(fakeCtx)
 const Tail = components['conversation.chat.turnTail']
 assert.ok(typeof Tail === 'function', 'tail registered')
 
-function payload(seq, actions, mode = 'latest') {
-  return { anchorSeq: seq, data: { content: [{ type: 'text', text: MARKER + '\n' + JSON.stringify({ rev: 't', mode, actions }) }] } }
+function payload(seq, actions, mode = 'latest', fallback) {
+  return { anchorSeq: seq, data: { content: [{ type: 'text', text: MARKER + '\n' + JSON.stringify(fallback === undefined ? { rev: 't', mode, actions } : { rev: 't', mode, fallback, actions }) }] } }
 }
 const mk = (entries) => {
   const map = new Map()
@@ -108,11 +108,15 @@ assert.deepEqual(labelsB, [
 ], 'B 轮只显示自己的三条，stop 弱档独占末行')
 console.log('OK  B 轮:', JSON.stringify(labelsB))
 
-// 3) C 轮没调用工具 → 回落到上一轮，并标记为"上轮建议"
+// 3) C 轮没调用工具 → 默认显示四条「通用建议」，不再回显上一轮
 const cTree = settled({ sessionId: 's', seq: 60, turn: turnC, useChat: (sel) => sel(snapB) })
-assert.ok(cTree !== null, 'C 轮必须仍能看到建议（回落上一轮）')
-assert.equal(cTree.props['data-stale'], '1', '回落时必须打上 stale 标记')
-assert.deepEqual(labelsOf(cTree).map((x) => x.label), ['B1', 'B2', 'B3'], '回落的正是上一轮那三条')
+assert.ok(cTree !== null, 'C 轮必须仍能看到兜底建议')
+assert.equal(cTree.props['data-stale'], undefined, '通用兜底不能标成上轮')
+assert.deepEqual(
+  labelsOf(cTree).map((x) => x.label),
+  ['继续', '展开细节', '给出可执行的下一步', '停'],
+  '默认兜底是四条通用建议',
+)
 {
   const flat = []
   const walk = (node) => {
@@ -121,10 +125,11 @@ assert.deepEqual(labelsOf(cTree).map((x) => x.label), ['B1', 'B2', 'B3'], '回�
     for (const child of Array.isArray(node.children) ? node.children : []) walk(child)
   }
   walk(cTree)
-  const badge = flat.filter((n) => n.props !== undefined && n.props.className === 'dns-stale')
-  assert.equal(badge.length, 1, '回落卡片必须带「上轮建议」标签，实际 ' + badge.length)
+  const badge = flat.filter((n) => n.props !== undefined && String(n.props.className ?? '').includes('dns-stale'))
+  assert.equal(badge.length, 1, '兜底卡片必须带角标，实际 ' + badge.length)
+  assert.ok(badge[0].children.join('').includes('通用建议'), '角标必须写明是通用建议：' + badge[0].children.join(''))
 }
-console.log('OK  C 轮（没调用工具）：回落上一轮并标记 stale')
+console.log('OK  C 轮（没调用工具）：四条通用建议 + 角标')
 
 // 4) latest 模式：历史轮次不渲染
 assert.equal(settled({ sessionId: 's', seq: 20, turn: turnA, useChat: (sel) => sel(snapB) }), null, 'latest 模式隐藏历史轮')

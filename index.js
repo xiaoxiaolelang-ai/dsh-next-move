@@ -32,7 +32,8 @@ const description = [
 
 /** 常驻提示：让模型每轮都调用一次工具，而不是靠它自己记得。 */
 const PROMPT_TEXT = [
-  "End the reply with the `suggest_next_steps` tool. Every reply gets a call, except a bare acknowledgement.",
+  "Every reply MUST end with a `suggest_next_steps` call before you stop. The only exception is a bare acknowledgement (for example \"ok\").",
+  "If you do not call it, the user sees generic fallback buttons instead of suggestions grounded in this turn — that is a worse experience, so call it.",
   "A turn that only ran tools still counts: the reply is what you write after them, so it ends with a call too.",
   "The first item is the next action and carries `recommended`: what the user would do next if they only said continue. Never restate finished work.",
   "If that action happens outside the chat, write the item as the message the user sends afterwards, not as an instruction.",
@@ -104,10 +105,90 @@ function normalizeActions(raw, max) {
   return [...head, ...middle, ...tail].slice(0, limit)
 }
 
+const GENERATE_PATH = '/api/dsh-next-move/generate'
+const CLIP_USER = 400
+const CLIP_ASSISTANT = 600
+const GEN_MAX_TOKENS = 200
+const GEN_TIMEOUT_MS = 8000
+const GEN_SYSTEM = [
+  'You write the four next-step actions a user would most plausibly take after an assistant reply.',
+  'Return ONLY JSON: {"actions":[...]} with 1-4 objects.',
+  'Each object: angle (standard|cautious|bold|stop), label (at most 12 chars), prompt (the message the user would send).',
+  'Exactly one carries "recommended": true. Use the conversation language.',
+].join(' ')
+
+function clip(value, limit) {
+  const text = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+  return text.length <= limit ? text : text.slice(0, limit) + '…'
+}
+
+/** 从模型输出里抠 JSON，容忍代码围栏与前后废话。 */
+function extractActions(text) {
+  const raw = String(text ?? '')
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start < 0 || end <= start) return null
+  try {
+    const parsed = JSON.parse(raw.slice(start, end + 1))
+    const actions = Array.isArray(parsed) ? parsed : parsed?.actions
+    return Array.isArray(actions) && actions.length > 0 ? actions.slice(0, 4) : null
+  } catch {
+    return null
+  }
+}
+
+/** 模型漏调时补一次很小的调用；任何失败都返回 ok:false，由客户端回落通用建议。 */
+async function generateActions(ctx, body) {
+  const llm = ctx.get('llm')
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function') return { ok: false, reason: 'no-llm' }
+  let selection
+  try {
+    selection = ctx.agentDefaultModel?.currentSelection?.()
+  } catch {
+    selection = undefined
+  }
+  if (selection === undefined || selection === null || typeof selection.provider !== 'string' || typeof selection.model !== 'string') {
+    return { ok: false, reason: 'no-model' }
+  }
+  const user = clip(body?.user, CLIP_USER)
+  const assistant = clip(body?.assistant, CLIP_ASSISTANT)
+  if (user === '' && assistant === '') return { ok: false, reason: 'no-context' }
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), GEN_TIMEOUT_MS)
+  try {
+    let text = ''
+    for await (const chunk of llm.stream({
+      provider: selection.provider,
+      model: selection.model,
+      messages: [
+        { role: 'system', content: GEN_SYSTEM },
+        { role: 'user', content: 'User: ' + user + '\nAssistant tail: ' + assistant },
+      ],
+      maxTokens: GEN_MAX_TOKENS,
+      temperature: 0,
+      signal: controller.signal,
+    })) {
+      if (chunk !== null && chunk !== undefined && chunk.type === 'text' && typeof chunk.text === 'string') text += chunk.text
+      if (text.length > 4000) break
+    }
+    const parsed = extractActions(text)
+    return parsed === null ? { ok: false, reason: 'unparseable' } : { ok: true, actions: parsed }
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function apply(ctx, config) {
   const rawMax = Number(config?.maxActions)
   const maxActions = Number.isInteger(rawMax) && rawMax > 0 ? rawMax : MAX_ACTIONS
   const history = config?.history === 'all' ? 'all' : 'latest'
+  /* 本轮模型没给建议时怎么办：generic（默认，四条通用建议）/ none（空着）/ stale（回显上一轮）。 */
+  const fallback = config?.fallback === 'none' || config?.fallback === 'stale' ? config.fallback : 'generic'
+  /* auto：宿主补一次小调用生成建议；失败回落 generic。默认开。 */
+  const auto = config?.auto !== false
 
   const promptMode = config?.prompt === "off" ? "off" : "always"
   if (promptMode === "always") {
@@ -152,7 +233,7 @@ function apply(ctx, config) {
             // 这一段只给客户端读：插件配置在客户端拿不到，上限与模式跟着这份算好的
             // 结果一起送达，规则因此只有一份。用户看不见——工具卡片被客户端接管。
             type: 'text',
-            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.26', mode: history, actions }),
+            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.27', mode: history, fallback, actions }),
           },
         ]
       },
@@ -161,6 +242,47 @@ function apply(ctx, config) {
       return { shown: normalizeActions(args?.actions, maxActions).length > 0 }
     },
   })
+
+  /* 模型漏调时，客户端来这里要一份"补生成"的建议；失败就回落到通用建议。 */
+  /* connection 是可选依赖：没有它（旧宿主/测试环境）就只跳过补生成，工具照常可用。 */
+  const registerGenerate = (child) => {
+    const connection = child.connection ?? child.get?.('connection')
+    if (connection === undefined || connection === null) return
+    if (connection.fetch === undefined || connection.fetch === null) return
+    if (typeof connection.fetch.register !== 'function') return
+    child.effect(
+      () =>
+        connection.fetch.register({
+          path: GENERATE_PATH,
+          methods: ['POST'],
+          requestBody: 'buffered',
+          fetch: async (request) => {
+            let body = null
+            try {
+              body = await request.json()
+            } catch {
+              return new Response(JSON.stringify({ ok: false, reason: 'bad-body' }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response(JSON.stringify(await generateActions(ctx, body)), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            })
+          },
+        }),
+      'dsh-next-move: generate route',
+    )
+  }
+
+  if (auto === true) {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['connection'], (child) => registerGenerate(child), 'dsh-next-move: generate route')
+    } else {
+      registerGenerate(ctx)
+    }
+  }
 }
 
-export { apply, inject, name, normalizeActions }
+export { apply, inject, name, normalizeActions, generateActions, extractActions, clip }

@@ -19,9 +19,9 @@ const css = [...cssArray.matchAll(/'((?:[^'\\]|\\.)*)'/g)].map((m) => m[1]).join
 
 /* 1) className ↔ CSS */
 const classNames = new Set([
-  ...[...src.matchAll(/className: '([^']+)'/g)].map((m) => m[1]),
-  ...[...src.matchAll(/className: "([^"]+)"/g)].map((m) => m[1]),
-])
+  ...[...src.matchAll(/className: '([^']+)'/g)].flatMap((m) => m[1].split(/\s+/)),
+  ...[...src.matchAll(/className: "([^"]+)"/g)].flatMap((m) => m[1].split(/\s+/)),
+].filter((name) => name !== ''))
 const missingCss = [...classNames].filter((name) => !css.includes('.' + name))
 assert.deepEqual(missingCss, [], `这些类名在 JS 里用了、CSS 里没有：${missingCss.join(', ')}`)
 

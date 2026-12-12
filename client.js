@@ -17,6 +17,15 @@ window.__ModuleLoader__.load({
 
     const NS = 'dsh-next-move'
     const MARKER = 'dsh-next-move/v1'
+    const GENERATE_URL = '/api/dsh-next-move/generate'
+    const AUTO_CACHE = 'dsh-next-move:auto:v1'
+    const AUTO_MAX = 24
+    /* 最近一次从宿主结果里读到的兜底模式；没读到过就按 generic。 */
+    let lastFallback = 'generic'
+    /* 宿主是否允许"补生成"；默认允许。 */
+    let lastAuto = true
+    /* 补生成失败原因：挂到角标 title 上，便于定位。 */
+    let autoFailReason = ''
     /** 只显示最新一轮时，历史轮次整段不渲染。 */
     const VISIBLE_TIERS = { rec: 'rec', normal: 'normal', weak: 'weak' }
 
@@ -24,14 +33,30 @@ window.__ModuleLoader__.load({
      * 数据：从工具结果里取出算好的 actions
      * ------------------------------------------------------------------ */
 
+    /**
+     * 模型这一轮没调用工具时的兜底：四条通用动作。
+     * 它们与上下文无关，所以界面上会标注"通用建议"，不会伪装成模型给的建议。
+     */
+    function genericActions(t) {
+      return [
+        { angle: 'standard', label: t('generic.continue'), prompt: t('generic.continuePrompt'), recommended: true },
+        { angle: 'cautious', label: t('generic.details'), prompt: t('generic.detailsPrompt') },
+        { angle: 'bold', label: t('generic.next'), prompt: t('generic.nextPrompt') },
+        { angle: 'stop', label: t('generic.stop'), prompt: t('generic.stopPrompt') },
+      ]
+    }
+
     /** 命中 MARKER 的那段文本 → actions；不是我们的段落返回 null。 */
     function parseMarkerText(text) {
       if (typeof text !== 'string' || !text.startsWith(MARKER)) return null
       try {
         const parsed = JSON.parse(text.slice(MARKER.length).trim())
-        return parsed !== null && typeof parsed === 'object' && Array.isArray(parsed.actions)
-          ? { actions: parsed.actions, mode: parsed.mode === 'all' ? 'all' : 'latest' }
-          : null
+        if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.actions)) return null
+        /* 兜底模式由宿主配置决定：generic（默认）/ none / stale。 */
+        const fallback = parsed.fallback === 'none' || parsed.fallback === 'stale' ? parsed.fallback : 'generic'
+        lastFallback = fallback
+        lastAuto = parsed.auto !== false
+        return { actions: parsed.actions, mode: parsed.mode === 'all' ? 'all' : 'latest', fallback }
       } catch {
         return null
       }
@@ -65,6 +90,110 @@ window.__ModuleLoader__.load({
         for (const key of Object.keys(current)) stack.push(current[key])
       }
       return null
+    }
+
+    /** 从一轮的节点里抓少量文本：给补生成用的上下文，必须短。 */
+    function collectContext(block, budget) {
+      const out = []
+      const seen = new Set()
+      const stack = [block]
+      let steps = 0
+      while (stack.length > 0 && steps < budget.steps) {
+        steps += 1
+        const current = stack.pop()
+        if (typeof current === 'string') {
+          if (
+            current.length >= 24
+            && current.length <= 700
+            && !current.startsWith(MARKER)
+            && !current.startsWith('{')
+            && !current.startsWith('[')
+            && !seen.has(current)
+          ) {
+            seen.add(current)
+            out.push(current)
+          }
+          continue
+        }
+        if (current === null || typeof current !== 'object') continue
+        if (seen.has(current)) continue
+        seen.add(current)
+        if (Array.isArray(current)) {
+          for (let i = current.length - 1; i >= 0; i -= 1) stack.push(current[i])
+          continue
+        }
+        for (const key of Object.keys(current)) stack.push(current[key])
+      }
+      out.sort((a, b) => a.length - b.length)
+      const assistant = out.length > 0 ? out[out.length - 1] : ''
+      const user = out.length > 1 ? out[out.length - 2] : ''
+      return { user: user.slice(-400), assistant: assistant.slice(-600) }
+    }
+
+    /** 模型输出不可信：只留能渲染的条目，并保证恰有一条推荐。 */
+    function sanitizeAuto(actions) {
+      if (!Array.isArray(actions)) return null
+      const out = []
+      for (const item of actions) {
+        if (item === null || typeof item !== 'object') continue
+        const label = typeof item.label === 'string' ? item.label.trim() : ''
+        if (label === '') continue
+        const angle = ['standard', 'cautious', 'bold', 'alternative', 'stop'].includes(item.angle) ? item.angle : 'standard'
+        const prompt = typeof item.prompt === 'string' && item.prompt.trim() !== '' ? item.prompt.trim() : label
+        out.push({ angle, label, prompt, recommended: item.recommended === true })
+        if (out.length === 4) break
+      }
+      if (out.length === 0) return null
+      const recommended = out.filter((item) => item.recommended === true)
+      if (recommended.length === 0) out[0].recommended = true
+      else if (recommended.length > 1) recommended.slice(1).forEach((item) => { item.recommended = false })
+      return out
+    }
+
+    function readAutoCache(key) {
+      try {
+        const raw = window.localStorage.getItem(AUTO_CACHE)
+        const all = raw === null ? {} : JSON.parse(raw)
+        return sanitizeAuto(all[key])
+      } catch {
+        return null
+      }
+    }
+
+    function writeAutoCache(key, actions) {
+      try {
+        const raw = window.localStorage.getItem(AUTO_CACHE)
+        const all = raw === null ? {} : JSON.parse(raw)
+        all[key] = actions
+        const keys = Object.keys(all)
+        for (const stale of keys.slice(0, Math.max(0, keys.length - AUTO_MAX))) delete all[stale]
+        window.localStorage.setItem(AUTO_CACHE, JSON.stringify(all))
+      } catch {
+        // 存不下不影响渲染
+      }
+    }
+
+    async function requestAutoActions(context) {
+      const request = typeof window !== 'undefined' && typeof window.fetch === 'function' ? window.fetch.bind(window) : null
+      if (request === null) return null
+      try {
+        const response = await request(GENERATE_URL, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify(context),
+        })
+        if (!response.ok) return null
+        const data = await response.json()
+        if (data !== null && data.ok === true) {
+          autoFailReason = ''
+          return sanitizeAuto(data.actions)
+        }
+        autoFailReason = data !== null && typeof data.reason === 'string' ? data.reason : 'unknown'
+        return null
+      } catch {
+        return null
+      }
     }
 
     /** 节点的收尾序号：公开字段先后试一遍，取不到就算了。 */
@@ -391,7 +520,7 @@ window.__ModuleLoader__.load({
       '.dns-btn[data-state="sent"]{background:transparent;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--dsw-alias-label-primary,#1a1a1a) 8%,transparent);color:var(--dsw-alias-label-secondary,#6b6f76)}',
       /* 回落卡片：整组降不透明度，并在上方给一条来源说明。 */
       '.dns-root[data-stale="1"] .dns-grid{opacity:.72}',
-      '.dns-stale{align-self:flex-start;margin:0 0 6px 2px;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:10px;letter-spacing:.08em;color:var(--dsw-alias-label-caption,#8a919c)}',
+      '.dns-stale,.dns-auto,.dns-generic{align-self:flex-start;margin:0 0 6px 2px;font-family:var(--dsw-font-mono,ui-monospace,monospace);font-size:10px;letter-spacing:.08em;color:var(--dsw-alias-label-caption,#8a919c)}',
       '.dns-error{grid-column:1/-1;margin:0;color:var(--dsw-alias-state-error-primary,#c0392b);font-size:12px;line-height:1.6;word-break:break-word}',
       '@media (prefers-reduced-motion:reduce){.dns-btn{transition:none}}',
     ].join('')
@@ -463,6 +592,8 @@ window.__ModuleLoader__.load({
         const [pending, setPending] = React.useState('')
         const [sent, setSent] = React.useState('')
         const [failure, setFailure] = React.useState('')
+        /* 宿主补生成的结果（按轮缓存）；没有就退回通用建议。 */
+        const [autoActions, setAutoActions] = React.useState(null)
         /* 同步闸门：pending 是 React 状态，要等下一次渲染才生效；
            同一帧里连点或点+按键会双双通过判断，于是发出去两条。 */
         const inFlight = React.useRef(false)
@@ -488,19 +619,56 @@ window.__ModuleLoader__.load({
           () => (payload === null ? recallTail(sessionId, endSeq) : null),
           [payload, sessionId, endSeq],
         )
-        /* 本轮没有建议时回落到"该会话上一轮的建议"，并打上 stale 标记。
-           只在**最新一轮**回落：历史轮次本就该是空的，给它补一张卡会让旧对话里凭空多出按钮。 */
+        /* 本轮没有建议时的兜底，由宿主配置决定：
+             generic（默认）—— 给四条通用建议，明确标注"通用建议"，不伪装成模型给的；
+             none          —— 空着；
+             stale         —— 旧行为：回显上一轮，并标注"上轮建议"。
+           只在**最新一轮**兜底：历史轮次本就该是空的。 */
         const isLatestTurn = typeof endSeq === 'number' && endSeq === latestEnd
-        const previous = payload === null && stored === null && isLatestTurn
+        const mode = lastFallback
+        const previous = mode === 'stale' && payload === null && stored === null && isLatestTurn
           ? recallTail(sessionId, latestTailBefore(sessionId, endSeq))
+          : null
+        const generic = mode === 'generic' && payload === null && stored === null && isLatestTurn
+          ? genericActions(t)
           : null
         const resolved = payload ?? stored ?? ((index.length === 0 || unattributable) && endSeq !== undefined && endSeq === latestEnd
           ? fallback.payload
-          : (previous === null ? null : { mode: 'all', actions: previous.actions, stale: true }))
+          : (previous !== null
+            ? { mode: 'all', actions: previous.actions, stale: true }
+            : (autoActions !== null
+              ? { mode: 'all', actions: autoActions, auto: true }
+              : (generic === null ? null : { mode: 'all', actions: generic, generic: true }))))
 
         React.useEffect(() => {
           if (payload !== null) rememberTail(sessionId, endSeq, payload)
         }, [payload, sessionId, endSeq])
+
+        /* 本轮模型漏调时，问宿主补一次（按轮缓存，避免重复花 token）。 */
+        React.useEffect(() => {
+          if (!lastAuto) return undefined
+          /* 只有默认的 generic 兜底才补生成：
+             none（用户要空着）与 stale（回显上一轮）都不该再花 token。 */
+          if (lastFallback !== 'generic') return undefined
+          if (payload !== null || stored !== null || !isLatestTurn) return undefined
+          if (typeof sessionId !== 'string' || sessionId === '' || typeof endSeq !== 'number') return undefined
+          const key = sessionId + '|' + endSeq
+          const cached = readAutoCache(key)
+          if (cached !== null) {
+            setAutoActions(cached)
+            return undefined
+          }
+          let alive = true
+          const context = collectContext(store, { steps: 2000 })
+          void requestAutoActions(context).then((actions) => {
+            if (!alive || actions === null) return
+            writeAutoCache(key, actions)
+            setAutoActions(actions)
+          })
+          return () => {
+            alive = false
+          }
+        }, [payload, stored, isLatestTurn, sessionId, endSeq, store])
 
         /* 这张卡片是否真的会渲染。**必须在这里算出来**：
            hook 不能放在下面那些 return null 之后——一旦某轮从"有建议"变成"没建议"，
@@ -609,7 +777,14 @@ window.__ModuleLoader__.load({
           role: 'group',
           'aria-label': t('group.label'),
         },
-          stale ? h('span', { className: 'dns-stale' }, t('staleLabel')) : null,
+          resolved.auto === true
+            ? h('span', { className: 'dns-stale dns-auto' }, t('autoLabel'))
+            : (resolved.generic === true
+              ? h('span', {
+                className: 'dns-stale dns-generic',
+                title: autoFailReason === '' ? undefined : 'auto failed: ' + autoFailReason,
+              }, t('genericLabel'))
+              : (stale ? h('span', { className: 'dns-stale' }, t('staleLabel')) : null)),
           h('div', { className: 'dns-grid' }, children))
       }
     }
@@ -619,12 +794,32 @@ window.__ModuleLoader__.load({
       hint: '点击发送，Shift+点击只填入输入框',
       'group.label': '下一步建议',
       staleLabel: '上轮建议',
+      genericLabel: '通用建议（本轮模型未给）',
+      autoLabel: '自动生成（本轮模型未给）',
+      'generic.continue': '继续',
+      'generic.continuePrompt': '继续',
+      'generic.details': '展开细节',
+      'generic.detailsPrompt': '把刚才那部分细节展开讲讲',
+      'generic.next': '给出可执行的下一步',
+      'generic.nextPrompt': '给出可执行的下一步，尽量具体到命令、文件或参数',
+      'generic.stop': '停',
+      'generic.stopPrompt': '先到这里，不用再往下展开',
     }
     const en = {
       sendFailed: 'Could not send: ',
       hint: 'Click to send, Shift+click to fill the composer',
       'group.label': 'Next steps',
       staleLabel: 'previous turn',
+      genericLabel: 'generic (the model gave none this turn)',
+      autoLabel: 'auto-generated (the model gave none this turn)',
+      'generic.continue': 'Continue',
+      'generic.continuePrompt': 'Continue',
+      'generic.details': 'Expand the details',
+      'generic.detailsPrompt': 'Expand on the details of what you just said',
+      'generic.next': 'Give me the concrete next step',
+      'generic.nextPrompt': 'Give me the concrete next step, down to a command, file or parameter',
+      'generic.stop': 'Stop',
+      'generic.stopPrompt': 'That is enough for now, no need to go further',
     }
 
     return {
