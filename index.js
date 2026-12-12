@@ -277,10 +277,10 @@ function apply(ctx, config) {
   }
 
   if (auto === true) {
-    if (typeof ctx.inject === 'function') {
-      ctx.inject(['connection'], (child) => registerGenerate(child), 'dsh-next-move: generate route')
-    } else {
+    try {
       registerGenerate(ctx)
+    } catch {
+      /* 补生成不是关键路径：注册失败也不能影响工具与卡片。 */
     }
   }
 }
