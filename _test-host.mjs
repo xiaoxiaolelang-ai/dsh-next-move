@@ -51,7 +51,7 @@ for (const word of scenarioWords) {
 // 体量：小。超过 200 词就说明又膨胀回去了
 const words = state.section.text.trim().split(/\s+/).length
 assert.ok(words <= 200, '提示词必须保持精简，当前 ' + words + ' 词')
-console.log('OK  常驻指令：order=9899，' + words + ' 词，无场景绑定，要求每轮调用 + 落到具体对象 + 禁止凑数')
+console.log('OK  常驻指令：order=10250，' + words + ' 词，无场景绑定，要求每轮调用 + 落到具体对象 + 禁止凑数')
 
 // 3) 渲染交回给客户端的第二段必须带 MARKER，且是算好的顺序
 const rendered = state.tool.output.render({ actions: [
@@ -64,8 +64,19 @@ const marker = rendered[1].text
 assert.ok(marker.startsWith('dsh-next-move/v1\n'), 'marker prefix')
 const payload = JSON.parse(marker.slice('dsh-next-move/v1\n'.length))
 assert.equal(payload.mode, 'latest')
+assert.equal(payload.auto, true, '默认 auto=true 必须随 marker 下发')
 assert.deepEqual(payload.actions.map((a) => a.label), ['照做', '先不做'])
 console.log('OK  render：MARKER 正确，推荐置顶 / stop 沉底，mode=latest')
+
+// 3b) auto: false 必须通过 marker 告诉客户端，避免客户端继续请求一条不存在的补生成路由
+{
+  const { ctx: c4, state: s4 } = makeCtx({ systemPrompt })
+  mod.apply(c4, { auto: false })
+  const renderedOff = s4.tool.output.render({ actions: [{ angle: 'standard', label: 'x' }] })
+  const payloadOff = JSON.parse(renderedOff[1].text.slice('dsh-next-move/v1\n'.length))
+  assert.equal(payloadOff.auto, false, 'auto:false 必须随 marker 下发，客户端不能默认当成 true')
+  console.log('OK  render：auto:false 正确随 marker 下发')
+}
 
 // 4) execute 的 shown 语义
 assert.deepEqual(await state.tool.execute({ actions: [{ angle: 'standard', label: 'x' }] }), { shown: true })

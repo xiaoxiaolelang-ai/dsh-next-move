@@ -40,13 +40,15 @@ dsh plugin add dsh-next-move
     maxActions: 4      # 1-4，默认 4
     history: latest    # latest=只在最新一轮显示（默认）；all=每轮都显示当轮的建议
     prompt: always     # always=注册一条常驻指令，让模型每轮收尾都调用工具；off=不注册
+    fallback: generic  # generic=通用建议（默认）；stale=回显上一轮；none=留空
+    auto: true         # true=模型漏调时让宿主补生成一次建议（默认）；false=不补生成
 ```
 
 ## 为什么某轮可能没有按钮
 
-建议不是插件凭空生成的，它来自**这一轮的工具调用结果**。插件注册一条常驻提示（`prompt: always`，排在系统提示接近末尾的 9899 位），要求模型每轮收尾都调用 `suggest_next_steps`——例外只有「纯确认、且没有下一步可做」的那种回复。
+建议优先来自**这一轮的工具调用结果**。插件注册一条常驻提示（`prompt: always`，order 10250，排在系统提示末尾），要求模型每轮收尾都调用 `suggest_next_steps`——例外只有「纯确认、且没有下一步可做」的那种回复。
 
-0.1.4 起这条提示只有 6 条规则、约 116 词（早期版本写到 247 词，而且把"发布 release → 更新条目"这种具体流程写了进去，等于过拟合一个场景）：
+这条提示只有 8 条精简规则（当前 172 词，测试约束 ≤ 200 词）：
 
 - **每轮都要调用**，只有"纯确认且没有下一步"才免。
 - **首条 = 下一步**，标 `recommended`。判断标准：*"如果用户只说了‘继续’，他实际会做什么？"* 已经做完的事不算步骤。
@@ -56,14 +58,21 @@ dsh plugin add dsh-next-move
 - 禁止泛泛填充，禁止让人再确认已经确认过的事。
 
 提示词刻意**不绑定任何具体场景**（不出现 release / pipeline / merge 这类词），换到写代码、查资料、做文档都同样成立。测试里有两条断言守着这条底线：词数 ≤ 200，且不得出现那批场景词。
-即便如此，**模型仍有可能漏掉某一轮**——这是提示词约束的固有限制，没有任何机制能保证百分之百。真实的失败方式是"那一轮什么都不显示"，不会串轮、不会显示上一轮的建议。插件的统计口径是：从 0.1.3 之前的实测看，带提示的轮次里约 70% 真的发起了调用；改完之后是否提高，要看后续数据。
+
+即便如此，**模型仍有可能漏掉某一轮**。漏掉时按 `fallback` 配置兜底（只作用于最新一轮，历史轮次不会借上一轮的建议）：
+
+- `generic`（默认）：先让宿主用当前默认模型补生成一次建议（`auto: true` 时；走 `llm.stream`，最多 200 token、temperature 0、8 秒超时）。生成失败或 `auto: false` 时显示四条“通用建议”，界面会明确标注“通用建议（本轮模型未给）”，不会伪装成模型给的。
+- `stale`：显示上一轮的建议并标注“上轮建议”，不调用补生成。
+- `none`：本轮留空，不调用补生成。
+
+补生成是 best-effort：没有可用模型、超时、返回无法解析等都会静默回落到通用建议。
 
 ## 原理与兼容
 
 - **Host 半**：注册 `suggest_next_steps` 工具，负责清洗（按立场去重、只留一个推荐、推荐置顶、`stop` 沉底、截断到上限），把算好的结果随工具结果一起交给客户端。
-- **Client 半**：不注册采集器，只注册 `conversation.chat.turnTail`；用宿主给的 `turn.start.seq` / `turn.end.seq` 定位本轮的工具结果。节点内部形状不是公开契约，所以按「数据段前缀」深搜而不是写死路径；万一认不出来，降级到采集器，且仍然只挂最新一轮。
+- **Client 半**：注册 `conversation.chat.turnTail` 渲染卡片，并用 `tool.call.toolview`（key `suggest_next_steps`）接管工具调用行、顺手采集一份兜底载荷；用宿主给的 `turn.start.seq` / `turn.end.seq` 定位本轮的工具结果。节点内部形状不是公开契约，所以按「数据段前缀」深搜而不是写死路径；万一认不出来，降级到采集器，且仍然只挂最新一轮。
 - **零依赖**：不 import 任何 `@deepseek-ai/*` 包（本地目录安装时那些包解析不到），工具用明文 JSON Schema 直接注册。
-- 声明 `engines.dsh >= 0.2.2-rc.1`，在 `0.2.2-rc.1` 上验证。
+- 声明 `engines.dsh >= 0.2.2-rc.1`；当前 0.1.28 在 `0.3.0-rc.5` 上验证。
 
 ## 重启后为什么还能看到
 
@@ -81,12 +90,12 @@ dsh plugin add dsh-next-move
 
 ## 开发与自检
 
-三个脚本都在本包目录内，路径按脚本自身位置解析，从任何目录跑都可以：
+`_test-*.mjs` 都在本包目录内、零依赖，路径按脚本自身位置解析，逐个用 `node` 执行即可（当前 10 个套件）：
 
-- `_test-next-move.mjs`（13 项）：用假 React/假 ctx 驱动真实组件，覆盖逐轮投影、不继承上一轮、`latest`/`all` 两种模式、1/3 条跨列、缓存失效、跨会话隔离、兜底通道。
-- `_test-normalize.mjs`（5 项）：从 `index.js` 里抽出 `normalizeActions` 直接跑，覆盖推荐置顶、`stop` 沉底、去重、截断、非法输入过滤。
-- `_test-host.mjs`（5 项）：假 ctx 跑 Host 半边，验证工具注册、常驻提示的 section 顺序、`prompt: off` 时不注册。
-- `_test-actions.mjs`（7 项）：带状态的 hook shim，验证点击发送、**失败后可重试**、Shift+点击**追加**已有草稿、以及无障碍标记。
+- `_test-next-steps.mjs`：假 React 驱动真实组件，覆盖逐轮投影、`latest`/`all`、版式、缓存、跨会话隔离、采集兜底、空节点下的通用建议、`auto:false` 不请求补生成。
+- `_test-generate.mjs`：用 DSH 0.3.0-rc.5 的真实流形状（顶层 `system`、`content` 块数组、`text-delta`/`block-end`）验证补生成请求与解析。
+- `_test-host.mjs`：假 ctx 跑 Host 半边，验证工具注册、常驻提示 section 顺序、payload 的 `auto` 标记、`prompt: off`。
+- 其余：`_test-actions.mjs`（点击/重试/Shift 追加）、`_test-normalize.mjs`（动作清洗）、`_test-keyboard.mjs`（快捷键）、`_test-load.mjs`（可选 connection 与自动路由注册）、`_test-hooks.mjs`、`_test-styles.mjs`、`_test-version.mjs`。
 
 ## License
 
@@ -118,8 +127,10 @@ In the profile's `cordis.patch.yml`, on this plugin's row:
     maxActions: 4      # 1-4, default 4
     history: latest    # latest = newest turn only (default); all = every turn keeps its own
     prompt: always     # always = register a standing instruction so the tool is called every turn; off = don't
+    fallback: generic  # generic = generic suggestions (default); stale = reuse the previous turn; none = leave blank
+    auto: true         # true = ask the host to generate once when the model skips the call (default); false = no generation
 ```
 
-Suggestions come from the turn's own tool call. With `prompt: always` the model is asked to call `suggest_next_steps` at the end of every reply; if a turn still has no call, that turn simply shows nothing — it never borrows the previous turn's buttons.
+Suggestions come from the turn's own tool call. With `prompt: always` (order 10250) the model is asked to call `suggest_next_steps` at the end of every reply. If a turn still has no call, the newest turn falls back according to `fallback`: `generic` shows four explicitly labelled generic suggestions (after one small host-side generation when `auto` is true), `stale` reuses the previous turn's suggestions and labels them, and `none` leaves the turn blank. Fallbacks never apply to historical turns.
 
-Requires DSH `>= 0.2.2-rc.1`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.
+Requires DSH `>= 0.2.2-rc.1`; version 0.1.28 is verified on `0.3.0-rc.5`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.

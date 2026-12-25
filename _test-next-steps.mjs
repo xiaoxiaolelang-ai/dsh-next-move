@@ -159,7 +159,9 @@ const empty = { order: [], nodes: new Map() }
 const fbLatest = labelsOf(settled({ sessionId: 's', seq: 60, turn: turnC, useChat: (sel) => sel(empty) }))
 assert.deepEqual(fbLatest, [{ label: 'FB', tier: 'normal', span: '1 / -1' }], '兜底：最新一轮拿到采集值')
 const fbHistoric = settled({ sessionId: 'fb', seq: 20, turn: turnA, useChat: (sel) => sel(empty) })
-assert.equal(fbHistoric, null, '兜底：历史轮次不渲染')
+assert.deepEqual(labelsOf(fbHistoric).map((x) => x.label),
+  ['继续', '展开细节', '给出可执行的下一步', '停'],
+  '兜底：采集值只属于自己的会话；拿不到时最新一轮应退回通用建议，而不是整张卡片消失')
 // 8) 会话隔离：另一个会话更大的 seq 不能把本会话的「最新一轮」判定带偏
 const snapS2 = mk([[15, [{ angle: 'standard', label: 'S2' }]]])
 const s2 = labelsOf(settled({ sessionId: 's2', seq: 20, turn: turnA, useChat: (sel) => sel(snapS2) }))
@@ -189,11 +191,10 @@ assert.deepEqual(
 console.log('OK  重启还原：按轮次记忆恢复 R1')
 
 // 11) 还原不能串会话：别的会话同一 seq 的那份不能用
-assert.equal(
-  settled({ sessionId: 'other', seq: 40, turn: turnB, useChat: (sel) => sel(noNodes) }),
-  null,
-  '另一个会话不得复用 re 会话的建议',
-)
+const otherTree = settled({ sessionId: 'other', seq: 40, turn: turnB, useChat: (sel) => sel(noNodes) })
+assert.deepEqual(labelsOf(otherTree).map((x) => x.label),
+  ['继续', '展开细节', '给出可执行的下一步', '停'],
+  '另一个会话不得复用 re 会话的建议；空节点下最新一轮走通用建议')
 console.log('OK  重启还原：不串会话')
 
 // 12) 实时渲染时要顺手写进记忆，供下次重启用
@@ -279,6 +280,31 @@ console.log('OK  写入去重：内容没变就不写盘')
   })
   assert.equal(historical, null, '历史轮次没有建议时必须为空，不能回落到上一条')
   console.log('OK  历史轮次不许回落')
+}
+
+// 12) auto:false：宿主已经不再注册补生成路由，客户端也不能再发请求
+{
+  const previousFetch = window.fetch
+  let fetchCalls = 0
+  window.fetch = async () => {
+    fetchCalls += 1
+    return { ok: false }
+  }
+  const offPayload = {
+    anchorSeq: 15,
+    data: { content: [{ type: 'text', text: MARKER + '\n' + JSON.stringify({
+      rev: 't', mode: 'latest', fallback: 'generic', auto: false,
+      actions: [{ angle: 'standard', label: 'AO' }],
+    }) }] },
+  }
+  const snapAutoOff = { order: ['off'], nodes: new Map([['off', offPayload]]) }
+  const tree = settled({ sessionId: 'auto-off', seq: 60, turn: turnC, useChat: (sel) => sel(snapAutoOff) })
+  assert.deepEqual(labelsOf(tree).map((x) => x.label),
+    ['继续', '展开细节', '给出可执行的下一步', '停'],
+    'auto:false 时最新一轮仍显示通用建议')
+  assert.equal(fetchCalls, 0, 'auto:false 时不得请求补生成接口')
+  window.fetch = previousFetch
+  console.log('OK  auto:false：不请求补生成，仍走通用建议')
 }
 
 console.log('\nall checks passed')

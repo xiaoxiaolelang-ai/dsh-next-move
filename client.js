@@ -632,13 +632,17 @@ window.__ModuleLoader__.load({
         const generic = mode === 'generic' && payload === null && stored === null && isLatestTurn
           ? genericActions(t)
           : null
-        const resolved = payload ?? stored ?? ((index.length === 0 || unattributable) && endSeq !== undefined && endSeq === latestEnd
+        /* 采集器兜底也要给后面的 generic/auto 兜底留路：
+           之前这里在 index 为空时直接返回 fallback.payload，而它很可能是 null，
+           于是整个 resolved 变成 null——连“通用建议”都被跳过，卡片就消失了。 */
+        const captured = (index.length === 0 || unattributable) && endSeq !== undefined && endSeq === latestEnd
           ? fallback.payload
-          : (previous !== null
-            ? { mode: 'all', actions: previous.actions, stale: true }
-            : (autoActions !== null
-              ? { mode: 'all', actions: autoActions, auto: true }
-              : (generic === null ? null : { mode: 'all', actions: generic, generic: true }))))
+          : null
+        const resolved = payload ?? stored ?? captured ?? (previous !== null
+          ? { mode: 'all', actions: previous.actions, stale: true }
+          : (autoActions !== null
+            ? { mode: 'all', actions: autoActions, auto: true }
+            : (generic === null ? null : { mode: 'all', actions: generic, generic: true })))
 
         React.useEffect(() => {
           if (payload !== null) rememberTail(sessionId, endSeq, payload)

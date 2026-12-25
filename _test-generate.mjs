@@ -15,19 +15,29 @@ const selection = { provider: 'deepseek', model: 'deepseek-flash' }
 {
   const ctx = ctxWith({
     async *stream(request) {
-      // 输入必须被压缩
-      const user = request.messages[1].content
+      // DSH 0.3.0-rc.5 GenerateOptions：system 是顶层字段，
+      // messages 里只有 user，并且 content 必须是 text 块数组。
+      assert.ok(typeof request.system === 'string' && request.system.length > 0, 'system 必须走顶层字段')
+      assert.equal(request.messages.length, 1)
+      assert.equal(request.messages[0].role, 'user')
+      assert.ok(Array.isArray(request.messages[0].content), 'content 必须是块数组')
+      assert.equal(request.messages[0].content[0].type, 'text')
+      const user = request.messages[0].content[0].text
       assert.ok(user.length <= 400 + 600 + 40, '输入必须压缩，实际 ' + user.length)
       assert.equal(request.maxTokens, 200)
       assert.equal(request.temperature, 0)
-      yield { type: 'text', text: '```json\n{"actions":[{"angle":"standard","label":"继续","recommended":true}]}\n```' }
+      yield { type: 'block-start', index: 0, blockType: 'text' }
+      yield { type: 'text-delta', index: 0, text: '```json\n{"actions":[' }
+      yield { type: 'text-delta', index: 0, text: '{"angle":"standard","label":"继续","recommended":true}]}\n```' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
     },
   }, selection)
 
   const result = await generateActions(ctx, { user: 'x'.repeat(2000), assistant: 'y'.repeat(2000) })
   assert.equal(result.ok, true, '正常路径应成功')
   assert.equal(result.actions.length, 1)
-  console.log('OK   正常路径：请求参数正确，JSON 围栏也能解析')
+  assert.equal(result.actions[0].label, '继续')
+  console.log('OK   正常路径：rc.5 的 system/content 形状正确，text-delta 拼接后 JSON 围栏也能解析')
 }
 
 /* 2) 没有 llm / 没有模型：明确失败，不抛错 */
@@ -48,10 +58,23 @@ const selection = { provider: 'deepseek', model: 'deepseek-flash' }
 /* 4) 模型输出不可解析 → unparseable */
 {
   const ctx = ctxWith({
-    async *stream() { yield { type: 'text', text: '抱歉，我无法给出建议。' } },
+    async *stream() { yield { type: 'text-delta', index: 0, text: '抱歉，我无法给出建议。' } },
   }, selection)
   assert.equal((await generateActions(ctx, { user: 'hello world, please continue' })).reason, 'unparseable')
   console.log('OK   不可解析：返回 unparseable')
+}
+
+/* 4b) 没有 text-delta、只给了完整 block-end 时也要能解析（兼容另一条流路径） */
+{
+  const ctx = ctxWith({
+    async *stream() {
+      yield { type: 'block-end', index: 0, block: { type: 'text', text: '{"actions":[{"angle":"standard","label":"继续"}]}' } }
+    },
+  }, selection)
+  const result = await generateActions(ctx, { user: 'hello world, please continue' })
+  assert.equal(result.ok, true, 'block-end 兜底应能解析')
+  assert.deepEqual(result.actions.map((a) => a.label), ['继续'])
+  console.log('OK   block-end：没有 text-delta 时用完整文本块兜底')
 }
 
 /* 5) 工具函数单测 */

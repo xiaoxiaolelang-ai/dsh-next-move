@@ -158,21 +158,27 @@ async function generateActions(ctx, body) {
   const timer = setTimeout(() => controller.abort(), GEN_TIMEOUT_MS)
   try {
     let text = ''
+    let blockText = ''
     for await (const chunk of llm.stream({
       provider: selection.provider,
       model: selection.model,
-      messages: [
-        { role: 'system', content: GEN_SYSTEM },
-        { role: 'user', content: 'User: ' + user + '\nAssistant tail: ' + assistant },
-      ],
+      system: GEN_SYSTEM,
+      messages: [{
+        role: 'user',
+        content: [{ type: 'text', text: 'User: ' + user + '\nAssistant tail: ' + assistant }],
+      }],
       maxTokens: GEN_MAX_TOKENS,
       temperature: 0,
       signal: controller.signal,
     })) {
-      if (chunk !== null && chunk !== undefined && chunk.type === 'text' && typeof chunk.text === 'string') text += chunk.text
+      if (chunk === null || chunk === undefined) continue
+      // DSH 0.3.0-rc.5 的 LLM 流是原始增量块：正文在 text-delta 上。
+      // 个别适配器可能只给完整的 block-end；没有增量时再用它兜底。
+      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+      else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') blockText = chunk.block.text
       if (text.length > 4000) break
     }
-    const parsed = extractActions(text)
+    const parsed = extractActions(text !== '' ? text : blockText)
     return parsed === null ? { ok: false, reason: 'unparseable' } : { ok: true, actions: parsed }
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : String(error) }
@@ -233,7 +239,7 @@ function apply(ctx, config) {
             // 这一段只给客户端读：插件配置在客户端拿不到，上限与模式跟着这份算好的
             // 结果一起送达，规则因此只有一份。用户看不见——工具卡片被客户端接管。
             type: 'text',
-            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.27', mode: history, fallback, actions }),
+            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.28', mode: history, fallback, auto, actions }),
           },
         ]
       },
