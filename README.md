@@ -46,9 +46,9 @@ dsh plugin add dsh-next-move
 
 ## 为什么某轮可能没有按钮
 
-建议优先来自**这一轮的工具调用结果**。插件注册一条常驻提示（`prompt: always`，order 10250，排在系统提示末尾），要求模型每轮收尾都调用 `suggest_next_steps`——例外只有「纯确认、且没有下一步可做」的那种回复。
+建议优先来自**这一轮的工具调用结果**。插件注册一条常驻提示（`prompt: always`，order 10250，排在系统提示末尾），要求模型每轮收尾只调用一次 `suggest_next_steps`，并把正文和这次调用写在同一条 assistant 消息里——例外只有「纯确认、且没有下一步可做」的那种回复。
 
-这条提示只有 8 条精简规则（当前 172 词，测试约束 ≤ 200 词）：
+这条提示只有 9 条精简规则（当前 199 词，测试约束 ≤ 200 词）：
 
 - **每轮都要调用**，只有"纯确认且没有下一步"才免。
 - **首条 = 下一步**，标 `recommended`。判断标准：*"如果用户只说了‘继续’，他实际会做什么？"* 已经做完的事不算步骤。
@@ -70,9 +70,10 @@ dsh plugin add dsh-next-move
 ## 原理与兼容
 
 - **Host 半**：注册 `suggest_next_steps` 工具，负责清洗（按立场去重、只留一个推荐、推荐置顶、`stop` 沉底、截断到上限），把算好的结果随工具结果一起交给客户端。
+- **不重复收尾**：当最新一条 assistant 消息已经有非空正文、且 `suggest_next_steps` 是这条消息里唯一的工具调用时，Host 调用 DSH 的 `exec.concludeTurn()`，本轮直接完成，不再请求第二次模型回复。裸工具调用、与其他工具同批、没有有效条目，或旧宿主没有该 API 时，不结束本轮，避免空回答、误截断其他工具结果或旧宿主报错；工具结果会引导模型把正文写完且本轮不要再次调用。
 - **Client 半**：注册 `conversation.chat.turnTail` 渲染卡片，并用 `tool.call.toolview`（key `suggest_next_steps`）接管工具调用行、顺手采集一份兜底载荷；用宿主给的 `turn.start.seq` / `turn.end.seq` 定位本轮的工具结果。节点内部形状不是公开契约，所以按「数据段前缀」深搜而不是写死路径；万一认不出来，降级到采集器，且仍然只挂最新一轮。
 - **零依赖**：不 import 任何 `@deepseek-ai/*` 包（本地目录安装时那些包解析不到），工具用明文 JSON Schema 直接注册。
-- 声明 `engines.dsh >= 0.2.2-rc.1`；当前 0.1.28 在 `0.3.0-rc.5` 上验证。
+- 声明 `engines.dsh >= 0.2.2-rc.1`；当前 0.1.29 在 `0.3.0-rc.5` 上验证。
 
 ## 重启后为什么还能看到
 
@@ -131,6 +132,8 @@ In the profile's `cordis.patch.yml`, on this plugin's row:
     auto: true         # true = ask the host to generate once when the model skips the call (default); false = no generation
 ```
 
-Suggestions come from the turn's own tool call. With `prompt: always` (order 10250) the model is asked to call `suggest_next_steps` at the end of every reply. If a turn still has no call, the newest turn falls back according to `fallback`: `generic` shows four explicitly labelled generic suggestions (after one small host-side generation when `auto` is true), `stale` reuses the previous turn's suggestions and labels them, and `none` leaves the turn blank. Fallbacks never apply to historical turns.
+Suggestions come from the turn's own tool call. With `prompt: always` (order 10250) the model is asked to call `suggest_next_steps` exactly once at the end of every reply, putting the reply text and the call in the same assistant message. If a turn still has no call, the newest turn falls back according to `fallback`: `generic` shows four explicitly labelled generic suggestions (after one small host-side generation when `auto` is true), `stale` reuses the previous turn's suggestions and labels them, and `none` leaves the turn blank. Fallbacks never apply to historical turns.
 
-Requires DSH `>= 0.2.2-rc.1`; version 0.1.28 is verified on `0.3.0-rc.5`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.
+When the latest assistant message already has visible text and `suggest_next_steps` is its only tool call, the Host calls DSH's `exec.concludeTurn()` so the turn completes without another model request. Tool-only calls without reply text, mixed tool batches, empty/invalid actions and older hosts without that API do not conclude the turn, avoiding empty answers or cutting off other tools.
+
+Requires DSH `>= 0.2.2-rc.1`; version 0.1.29 is verified on `0.3.0-rc.5`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.

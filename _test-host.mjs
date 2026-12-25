@@ -11,7 +11,7 @@ function makeCtx(options = {}) {
   const state = { tool: null, section: null }
   const ctx = {
     tools: { register: (def) => { state.tool = def } },
-    get: (n) => (n === 'systemPrompt' ? options.systemPrompt : undefined),
+    get: (n) => (n === 'systemPrompt' ? options.systemPrompt : n === 'sessions' ? options.sessions : undefined),
     effect: (fn) => fn(),
   }
   return { ctx, state }
@@ -42,6 +42,10 @@ assert.ok(state.section.text.includes('if they only said continue'), '首条必�
 assert.ok(state.section.text.includes('message the user sends afterwards'), '聊天外动作要写成完成后的那句消息')
 assert.ok(state.section.text.includes('Never restate finished work'), '已完成的步骤不得再当推荐项')
 assert.ok(!state.section.text.includes('Skip it only when'), '不能保留那条容易被当借口的例外')
+assert.ok(state.section.text.includes('same assistant message'), '提示必须要求正文与工具调用在同一条消息里')
+assert.ok(state.section.text.includes('exactly one'), '每轮只能调用一次')
+assert.ok(state.section.text.includes('never call it twice'), '禁止二次调用')
+assert.ok(state.section.text.includes('successful call ends the turn'), '必须说明成功调用后本轮结束')
 
 // 通用性：提示词里不许出现某一种具体场景的名词，否则就是过拟合
 const scenarioWords = ['restart', 'release', 'pull request', 'merge', 'pipeline', 'chain', 'downstream', 'entry file', 'commit']
@@ -60,6 +64,8 @@ const rendered = state.tool.output.render({ actions: [
 ] })
 assert.equal(rendered.length, 2)
 assert.equal(rendered[0].type, 'text')
+assert.ok(rendered[0].text.includes('do not call suggest_next_steps again'), '工具结果必须告诉模型不要在未结束的轮次里重复调用')
+assert.ok(state.tool.description.includes('a successful call ends the turn'), '工具描述必须说明成功调用会结束本轮')
 const marker = rendered[1].text
 assert.ok(marker.startsWith('dsh-next-move/v1\n'), 'marker prefix')
 const payload = JSON.parse(marker.slice('dsh-next-move/v1\n'.length))
@@ -83,6 +89,96 @@ assert.deepEqual(await state.tool.execute({ actions: [{ angle: 'standard', label
 assert.deepEqual(await state.tool.execute({ actions: [] }), { shown: false })
 assert.deepEqual(await state.tool.execute({ actions: [{ angle: 'standard', label: '   ' }] }), { shown: false })
 console.log('OK  execute：有可用条目 true，空/全非法 false')
+
+// 4b) 只在「有正文 + 本次是该消息里唯一工具调用」时结束本轮
+{
+  const sessions = (content) => ({
+    get: (id) => id === 'agent-1'
+      ? { snapshotEvents: () => [{ type: 'assistant/message', data: { message: { content } } }] }
+      : undefined,
+  })
+  const actions = [{ angle: 'standard', label: '继续' }]
+  const call = async (content, options = {}) => {
+    const { withConclude, actions: suppliedActions = actions, ...execFields } = options
+    const concluded = []
+    const { ctx: c, state: s } = makeCtx({ systemPrompt, sessions: sessions(content) })
+    mod.apply(c, { prompt: 'off' })
+    const exec = { agent: { id: 'agent-1' }, ...execFields }
+    if (withConclude !== false) exec.concludeTurn = () => concluded.push(true)
+    const result = await s.tool.execute({ actions: suppliedActions }, exec)
+    return { result, concluded: concluded.length }
+  }
+
+  const normal = await call([
+    { type: 'reasoning', text: 'thinking' },
+    { type: 'text', text: '这是最终回答' },
+    { type: 'tool-call', name: 'suggest_next_steps' },
+  ])
+  assert.deepEqual(normal.result, { shown: true })
+  assert.equal(normal.concluded, 1, '有正文且只有本工具调用时必须 concludeTurn')
+
+  const bare = await call([
+    { type: 'reasoning', text: 'thinking' },
+    { type: 'tool-call', name: 'suggest_next_steps' },
+  ])
+  assert.deepEqual(bare.result, { shown: true })
+  assert.equal(bare.concluded, 0, '只有工具调用、还没正文时不能结束本轮，否则用户看到空回答')
+
+  {
+    const { ctx: c, state: s } = makeCtx({
+      systemPrompt,
+      sessions: { get: () => ({ snapshotEvents: () => [
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '上一条消息的正文' }] } } },
+        { type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', name: 'suggest_next_steps' }] } } },
+      ] }) },
+    })
+    mod.apply(c, { prompt: 'off' })
+    let count = 0
+    await s.tool.execute({ actions }, { agent: { id: 'agent-1' }, concludeTurn: () => { count += 1 } })
+    assert.equal(count, 0, '更早消息里的正文不能算作当前消息的正文')
+  }
+
+  const batched = await call([
+    { type: 'text', text: '这是最终回答' },
+    { type: 'tool-call', name: 'suggest_next_steps' },
+    { type: 'tool-call', name: 'ops_bash' },
+  ])
+  assert.equal(batched.concluded, 0, '同一条消息里还有别的工具调用时不能结束本轮，否则会截断其他工具结果')
+
+  const foreignCall = await call([
+    { type: 'text', text: '这是最终回答' },
+    { type: 'tool-call', name: 'run_code' },
+  ])
+  assert.equal(foreignCall.concluded, 0, '经 PTC 的 run_code 间接调用时不能误结束本轮')
+
+  const noActions = await call([
+    { type: 'text', text: '这是最终回答' },
+    { type: 'tool-call', name: 'suggest_next_steps' },
+  ])
+  assert.equal(noActions.concluded, 1)
+
+  const oldHost = await call([
+    { type: 'text', text: '这是最终回答' },
+    { type: 'tool-call', name: 'suggest_next_steps' },
+  ], { withConclude: false })
+  assert.equal(oldHost.concluded, 0, '没有 concludeTurn 的旧宿主不能抛错')
+
+  const noSessions = await (async () => {
+    const { ctx: c, state: s } = makeCtx({ systemPrompt })
+    mod.apply(c, { prompt: 'off' })
+    const exec = { agent: { id: 'agent-1' }, concludeTurn: () => { throw new Error('must not conclude without sessions') } }
+    return await s.tool.execute({ actions }, exec)
+  })()
+  assert.deepEqual(noSessions, { shown: true }, '取不到会话时降级为不结束本轮')
+
+  const invalid = await call([
+    { type: 'text', text: '这是最终回答' },
+    { type: 'tool-call', name: 'suggest_next_steps' },
+  ], { actions: [] })
+  assert.deepEqual(invalid.result, { shown: false })
+  assert.equal(invalid.concluded, 0, '没有可展示的条目时也不结束本轮，避免把无效建议静默变成空回答')
+  console.log('OK  concludeTurn：有正文且唯一调用才结束；裸调用/多工具/无有效条目/旧宿主/无会话都安全降级')
+}
 
 // 5) prompt: off 或宿主没有 systemPrompt 时不注册 section，且不抛
 {

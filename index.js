@@ -25,15 +25,17 @@ const description = [
   'Give them in the order you want them read: the single `recommended` entry is moved to the first cell of a 2x2 grid.',
   'Use at most one entry per stance, chosen from: cautious (smaller step, verify first), standard (the sensible move),',
   'bold (push the same route harder), alternative (a different route — the current approach is given up), stop (this need not be done at all).',
-  'Call it at the end of every reply, after the prose.',
+  'Call it at the end of every reply, after all other tool calls and the prose, exactly once.',
   'Two to four is the usual number; never pad. Omit `prompt` when the button text is already a sentence the user could send.',
-  'This never waits for an answer: it returns immediately and your turn ends normally.',
+  'Write the complete user-visible reply first in the same assistant message: a successful call ends the turn, so never call it tool-only, never call it twice, and never add another reply.',
+  'It returns immediately and never waits for a user answer.',
 ].join(' ')
 
 /** 常驻提示：让模型每轮都调用一次工具，而不是靠它自己记得。 */
 const PROMPT_TEXT = [
-  "Every reply MUST end with a `suggest_next_steps` call before you stop. The only exception is a bare acknowledgement (for example \"ok\").",
-  "If you do not call it, the user sees generic fallback buttons instead of suggestions grounded in this turn — that is a worse experience, so call it.",
+  "Every reply MUST end with exactly one `suggest_next_steps` call before you stop; the only exception is a bare acknowledgement (for example \"ok\").",
+  "After all other tool calls, write the complete reply in the same assistant message as that call. A successful call ends the turn: never use it as a tool-only step, never call it twice, never add another reply.",
+  "Without a call, the user sees generic fallback buttons instead of suggestions grounded in this turn.",
   "A turn that only ran tools still counts: the reply is what you write after them, so it ends with a call too.",
   "The first item is the next action and carries `recommended`: what the user would do next if they only said continue. Never restate finished work.",
   "If that action happens outside the chat, write the item as the message the user sends afterwards, not as an instruction.",
@@ -187,6 +189,40 @@ async function generateActions(ctx, body) {
   }
 }
 
+/**
+ * `exec.concludeTurn()` 会直接结束整轮：如果当前 assistant 消息还没写正文，用户会收到空回答；
+ * 如果同一批还有别的工具调用，模型也没机会回应那些工具结果。
+ * 所以只有「当前消息有正文，且 suggest_next_steps 是这条消息唯一的工具调用」时才结束本轮。
+ * 取不到会话或旧宿主没有 concludeTurn 时一律返回 false，安全降级。
+ */
+function canConcludeTurn(ctx, exec) {
+  if (exec === null || exec === undefined || typeof exec.concludeTurn !== 'function') return false
+  try {
+    const sessions = ctx.get('sessions')
+    const session = sessions?.get?.(exec.agent?.id)
+    if (session === null || session === undefined || typeof session.snapshotEvents !== 'function') return false
+    const events = session.snapshotEvents()
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i]
+      if (event?.type !== 'assistant/message') continue
+      const content = event.data?.message?.content
+      if (!Array.isArray(content)) return false
+      let hasText = false
+      let calls = 0
+      let hasOurCall = false
+      for (const block of content) {
+        if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') hasText = true
+        else if (block?.type === 'tool-call') {
+          calls += 1
+          if (block.name === 'suggest_next_steps') hasOurCall = true
+        }
+      }
+      return hasText && calls === 1 && hasOurCall
+    }
+  } catch {}
+  return false
+}
+
 function apply(ctx, config) {
   const rawMax = Number(config?.maxActions)
   const maxActions = Number.isInteger(rawMax) && rawMax > 0 ? rawMax : MAX_ACTIONS
@@ -232,20 +268,22 @@ function apply(ctx, config) {
           {
             type: 'text',
             text: actions.length > 0
-              ? 'Suggestions are visible to the user under your reply.'
+              ? 'Suggestions are visible to the user under your reply. If this turn has not ended, write the final reply now; do not call suggest_next_steps again this turn.'
               : 'No suggestions were shown: every entry was missing a usable label.',
           },
           {
             // 这一段只给客户端读：插件配置在客户端拿不到，上限与模式跟着这份算好的
             // 结果一起送达，规则因此只有一份。用户看不见——工具卡片被客户端接管。
             type: 'text',
-            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.28', mode: history, fallback, auto, actions }),
+            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.29', mode: history, fallback, auto, actions }),
           },
         ]
       },
     },
-    async execute(args) {
-      return { shown: normalizeActions(args?.actions, maxActions).length > 0 }
+    async execute(args, exec) {
+      const shown = normalizeActions(args?.actions, maxActions).length > 0
+      if (shown && canConcludeTurn(ctx, exec)) exec.concludeTurn()
+      return { shown }
     },
   })
 
