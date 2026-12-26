@@ -42,10 +42,9 @@ assert.ok(state.section.text.includes('if they only said continue'), '首条必�
 assert.ok(state.section.text.includes('message the user sends afterwards'), '聊天外动作要写成完成后的那句消息')
 assert.ok(state.section.text.includes('Never restate finished work'), '已完成的步骤不得再当推荐项')
 assert.ok(!state.section.text.includes('Skip it only when'), '不能保留那条容易被当借口的例外')
-assert.ok(state.section.text.includes('same assistant message'), '提示必须要求正文与工具调用在同一条消息里')
-assert.ok(state.section.text.includes('exactly one'), '每轮只能调用一次')
-assert.ok(state.section.text.includes('never call it twice'), '禁止二次调用')
-assert.ok(state.section.text.includes('successful call ends the turn'), '必须说明成功调用后本轮结束')
+assert.ok(!state.section.text.includes('same assistant message'), '不能强制正文与工具调用同一条消息：实测这条要求会让模型完全不调用')
+assert.ok(!state.section.text.includes('tool-only'), '不能禁止先调用工具再写正文的正常模式')
+assert.ok(state.section.text.includes('after calling it, do not run more tools'), '必须要求在整轮工作完成后再调用，调用后不要再跑工具')
 
 // 通用性：提示词里不许出现某一种具体场景的名词，否则就是过拟合
 const scenarioWords = ['restart', 'release', 'pull request', 'merge', 'pipeline', 'chain', 'downstream', 'entry file', 'commit']
@@ -65,7 +64,8 @@ const rendered = state.tool.output.render({ actions: [
 assert.equal(rendered.length, 2)
 assert.equal(rendered[0].type, 'text')
 assert.ok(rendered[0].text.includes('do not call suggest_next_steps again'), '工具结果必须告诉模型不要在未结束的轮次里重复调用')
-assert.ok(state.tool.description.includes('a successful call ends the turn'), '工具描述必须说明成功调用会结束本轮')
+assert.ok(state.tool.description.includes('after the prose, and only after all work for this turn is complete'), '工具描述必须要求完成全部工作后再调用，同时不禁止先工具后正文')
+assert.ok(!state.tool.description.includes('tool-only'), '工具描述也不能禁止先调用再写正文')
 const marker = rendered[1].text
 assert.ok(marker.startsWith('dsh-next-move/v1\n'), 'marker prefix')
 const payload = JSON.parse(marker.slice('dsh-next-move/v1\n'.length))

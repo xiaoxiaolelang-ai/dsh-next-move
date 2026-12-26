@@ -20,6 +20,8 @@ window.__ModuleLoader__.load({
     const GENERATE_URL = '/api/dsh-next-move/generate'
     const AUTO_CACHE = 'dsh-next-move:auto:v1'
     const AUTO_MAX = 24
+    const AUTO_USER_CHARS = 800
+    const AUTO_ASSISTANT_CHARS = 1600
     /* 最近一次从宿主结果里读到的兜底模式；没读到过就按 generic。 */
     let lastFallback = 'generic'
     /* 宿主是否允许"补生成"；默认允许。 */
@@ -56,6 +58,9 @@ window.__ModuleLoader__.load({
         const fallback = parsed.fallback === 'none' || parsed.fallback === 'stale' ? parsed.fallback : 'generic'
         lastFallback = fallback
         lastAuto = parsed.auto !== false
+        /* 空 actions 说明这一轮没有任何可用建议：按“没有 payload”处理，
+           让最新一轮走 generic/auto 兜底；否则 payload 非空但 items 为空，整张卡片会消失。 */
+        if (parsed.actions.length === 0) return null
         return { actions: parsed.actions, mode: parsed.mode === 'all' ? 'all' : 'latest', fallback }
       } catch {
         return null
@@ -93,7 +98,43 @@ window.__ModuleLoader__.load({
     }
 
     /** 从一轮的节点里抓少量文本：给补生成用的上下文，必须短。 */
-    function collectContext(block, budget) {
+    /**
+     * 从当前轮次的节点里取最后一条可见 assistant 正文和用户消息。
+     * 不能按字符串长度猜：长回答会被 700 字上限排除，旧回答/代码块反而可能胜出。
+     * 快照里没有可识别的 assistant-step 节点时返回 null，由旧启发式兜底。
+     */
+    function collectTurnContext(store, order, startSeq, endSeq) {
+      if (!Array.isArray(order) || typeof startSeq !== 'number' || typeof endSeq !== 'number') return null
+      const read = typeof store?.get === 'function' ? (key) => store.get(key) : (key) => store?.[key]
+      let user = ''
+      let assistant = ''
+      for (const key of order) {
+        let node
+        try { node = read(key) } catch { continue }
+        if (node === null || node === undefined) continue
+        const seq = nodeSeq(node)
+        if (typeof seq !== 'number' || seq < startSeq || seq > endSeq) continue
+        if (node.kind === 'assistant-step') {
+          const blocks = node.data?.blocks
+          if (!Array.isArray(blocks)) continue
+          const text = blocks
+            .filter((block) => block?.kind === 'text' && typeof block.text === 'string')
+            .map((block) => block.text)
+            .join('')
+            .trim()
+          if (text !== '') assistant = text
+        } else if (node.kind === 'user' || node.kind === 'steering') {
+          const content = node.data?.content
+          const text = (typeof content === 'string' ? content : typeof content?.text === 'string' ? content.text : '').trim()
+          if (text !== '') user = text
+        }
+      }
+      if (assistant === '') return null
+      return { user: user.slice(-AUTO_USER_CHARS), assistant: assistant.slice(-AUTO_ASSISTANT_CHARS) }
+    }
+
+    /** 节点形状变化时的旧启发式兜底；正常会话优先走 collectTurnContext。 */
+    function collectLegacyContext(block, budget) {
       const out = []
       const seen = new Set()
       const stack = [block]
@@ -128,6 +169,10 @@ window.__ModuleLoader__.load({
       const assistant = out.length > 0 ? out[out.length - 1] : ''
       const user = out.length > 1 ? out[out.length - 2] : ''
       return { user: user.slice(-400), assistant: assistant.slice(-600) }
+    }
+
+    function collectContext(store, order, startSeq, endSeq, budget) {
+      return collectTurnContext(store, order, startSeq, endSeq) ?? collectLegacyContext(store, budget)
     }
 
     /** 模型输出不可信：只留能渲染的条目，并保证恰有一条推荐。 */
@@ -663,7 +708,7 @@ window.__ModuleLoader__.load({
             return undefined
           }
           let alive = true
-          const context = collectContext(store, { steps: 2000 })
+          const context = collectContext(store, order, startSeq, endSeq, { steps: 2000 })
           void requestAutoActions(context).then((actions) => {
             if (!alive || actions === null) return
             writeAutoCache(key, actions)
@@ -672,7 +717,7 @@ window.__ModuleLoader__.load({
           return () => {
             alive = false
           }
-        }, [payload, stored, isLatestTurn, sessionId, endSeq, store])
+        }, [payload, stored, isLatestTurn, sessionId, endSeq, startSeq, store, order])
 
         /* 这张卡片是否真的会渲染。**必须在这里算出来**：
            hook 不能放在下面那些 return null 之后——一旦某轮从"有建议"变成"没建议"，

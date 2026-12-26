@@ -307,4 +307,60 @@ console.log('OK  写入去重：内容没变就不写盘')
   console.log('OK  auto:false：不请求补生成，仍走通用建议')
 }
 
+// 13) 空 actions 的 payload 不能把兜底一起吞掉：模型传了无效/空列表时，最新一轮仍要有通用建议
+{
+  const snapEmptyActions = mk([[75, []]])
+  const tree = settled({
+    sessionId: 'empty-actions',
+    seq: 80,
+    turn: { start: { seq: 70 }, end: { seq: 80 } },
+    useChat: (sel) => sel(snapEmptyActions),
+  })
+  assert.deepEqual(
+    labelsOf(tree).map((x) => x.label),
+    ['继续', '展开细节', '给出可执行的下一步', '停'],
+    '空 actions 的 payload 必须视为无效，回落到通用建议而不是整张卡片消失',
+  )
+console.log('OK  空 actions payload：回落通用建议，不让卡片消失')
+}
+
+// 14) 自动补生成必须用本轮最后一条 assistant 正文和用户消息，不能按字符串长度猜
+{
+  const oldAnswer = 'OLD-ASSISTANT ' + '旧'.repeat(1000)
+  const userText = '把第三步改短一点'
+  const finalText = 'FINAL-' + '长回答'.repeat(450) + '-END'
+  const nodes = [
+    ['old', { kind: 'assistant-step', anchorSeq: 70, data: { blocks: [{ kind: 'text', text: oldAnswer }] } }],
+    ['user', { kind: 'user', anchorSeq: 105, data: { content: { text: userText } } }],
+    ['interim', { kind: 'assistant-step', anchorSeq: 110, data: { blocks: [{ kind: 'text', text: '我先检查一下。' }] } }],
+    ['code', { kind: 'assistant-step', anchorSeq: 120, data: { blocks: [{ kind: 'text', text: 'CODE ' + 'x'.repeat(2500) }] } }],
+    ['final', { kind: 'assistant-step', anchorSeq: 135, data: { blocks: [
+      { kind: 'reasoning', text: '很长的推理'.repeat(300) },
+      { kind: 'text', text: finalText },
+    ] } }],
+  ]
+  const snapContext = { order: nodes.map(([id]) => id), nodes: new Map(nodes) }
+  const previousFetch = window.fetch
+  const bodies = []
+  window.fetch = async (_url, init) => {
+    bodies.push(JSON.parse(init.body))
+    return { ok: true, async json() { return { ok: true, actions: [{ angle: 'standard', label: '继续' }] } } }
+  }
+  settled({
+    sessionId: 'auto-context',
+    seq: 140,
+    turn: { start: { seq: 100 }, end: { seq: 140 } },
+    useChat: (sel) => sel(snapContext),
+  })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(bodies.length, 1, '没有 payload 的最新轮次必须发一次补生成请求')
+  assert.equal(bodies[0].user, userText, '必须用本轮的用户消息，而不是旧回复或代码块')
+  assert.equal(bodies[0].assistant, finalText.slice(-1600), '必须用本轮最后一条可见 assistant 正文，并放宽截断到 1600 字')
+  assert.ok(!bodies[0].assistant.includes('OLD-ASSISTANT'), '旧回答不能混进本轮上下文')
+  assert.ok(!bodies[0].assistant.includes('CODE'), '代码块不能冒充本轮回答')
+  if (previousFetch === undefined) delete window.fetch
+  else window.fetch = previousFetch
+  console.log('OK  自动补生成：取本轮最后一条 assistant 正文，长回答不被 700 字启发式筛掉')
+}
+
 console.log('\nall checks passed')

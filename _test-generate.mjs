@@ -3,9 +3,13 @@ import assert from 'node:assert'
 import { generateActions, extractActions, clip } from './index.js'
 
 function ctxWith(llm, selection) {
-  return {
-    get: (name) => (name === 'llm' ? llm : undefined),
+  const services = {
+    llm,
     agentDefaultModel: { currentSelection: () => selection },
+  }
+  return {
+    /* 真实 Cordis 里未 inject 的服务只能通过 get() 读，直接 ctx.agentDefaultModel 会抛错。 */
+    get: (name) => services[name],
   }
 }
 
@@ -23,7 +27,7 @@ const selection = { provider: 'deepseek', model: 'deepseek-flash' }
       assert.ok(Array.isArray(request.messages[0].content), 'content 必须是块数组')
       assert.equal(request.messages[0].content[0].type, 'text')
       const user = request.messages[0].content[0].text
-      assert.ok(user.length <= 400 + 600 + 40, '输入必须压缩，实际 ' + user.length)
+      assert.ok(user.length <= 800 + 1600 + 40, '输入必须压缩，实际 ' + user.length)
       assert.equal(request.maxTokens, 200)
       assert.equal(request.temperature, 0)
       yield { type: 'block-start', index: 0, blockType: 'text' }
@@ -43,7 +47,11 @@ const selection = { provider: 'deepseek', model: 'deepseek-flash' }
 /* 2) 没有 llm / 没有模型：明确失败，不抛错 */
 {
   assert.equal((await generateActions(ctxWith(undefined, selection), { user: 'a' })).reason, 'no-llm')
-  const ctx = { get: () => ({ stream: async function* () {} }), agentDefaultModel: { currentSelection: () => undefined } }
+  const ctx = {
+    get: (name) => (name === 'llm'
+      ? { stream: async function* () {} }
+      : name === 'agentDefaultModel' ? { currentSelection: () => undefined } : undefined),
+  }
   assert.equal((await generateActions(ctx, { user: 'a' })).reason, 'no-model')
   console.log('OK   缺少 llm / 模型：返回明确 reason')
 }

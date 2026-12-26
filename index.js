@@ -25,19 +25,18 @@ const description = [
   'Give them in the order you want them read: the single `recommended` entry is moved to the first cell of a 2x2 grid.',
   'Use at most one entry per stance, chosen from: cautious (smaller step, verify first), standard (the sensible move),',
   'bold (push the same route harder), alternative (a different route — the current approach is given up), stop (this need not be done at all).',
-  'Call it at the end of every reply, after all other tool calls and the prose, exactly once.',
+  'Call it at the end of every reply, after the prose, and only after all work for this turn is complete; never run more tools after calling it.',
   'Two to four is the usual number; never pad. Omit `prompt` when the button text is already a sentence the user could send.',
-  'Write the complete user-visible reply first in the same assistant message: a successful call ends the turn, so never call it tool-only, never call it twice, and never add another reply.',
-  'It returns immediately and never waits for a user answer.',
+  'This never waits for an answer: it returns immediately and your turn ends normally.',
 ].join(' ')
 
 /** 常驻提示：让模型每轮都调用一次工具，而不是靠它自己记得。 */
 const PROMPT_TEXT = [
-  "Every reply MUST end with exactly one `suggest_next_steps` call before you stop; the only exception is a bare acknowledgement (for example \"ok\").",
-  "After all other tool calls, write the complete reply in the same assistant message as that call. A successful call ends the turn: never use it as a tool-only step, never call it twice, never add another reply.",
-  "Without a call, the user sees generic fallback buttons instead of suggestions grounded in this turn.",
+  "Every reply MUST end with a `suggest_next_steps` call before you stop. The only exception is a bare acknowledgement (for example \"ok\").",
+  "If you do not call it, the user sees generic fallback buttons instead of suggestions grounded in this turn — that is a worse experience, so call it.",
   "A turn that only ran tools still counts: the reply is what you write after them, so it ends with a call too.",
   "The first item is the next action and carries `recommended`: what the user would do next if they only said continue. Never restate finished work.",
+  "Call it only after all work for this turn is complete; after calling it, do not run more tools.",
   "If that action happens outside the chat, write the item as the message the user sends afterwards, not as an instruction.",
   "Ground each item in this turn: name the file, command, error or value involved. One real item beats four padded ones.",
   "`label` is the action in the conversation language; `prompt` is the exact message to send, with the detail a fresh turn needs.",
@@ -108,8 +107,8 @@ function normalizeActions(raw, max) {
 }
 
 const GENERATE_PATH = '/api/dsh-next-move/generate'
-const CLIP_USER = 400
-const CLIP_ASSISTANT = 600
+const CLIP_USER = 800
+const CLIP_ASSISTANT = 1600
 const GEN_MAX_TOKENS = 200
 const GEN_TIMEOUT_MS = 8000
 const GEN_SYSTEM = [
@@ -145,7 +144,9 @@ async function generateActions(ctx, body) {
   if (llm === undefined || llm === null || typeof llm.stream !== 'function') return { ok: false, reason: 'no-llm' }
   let selection
   try {
-    selection = ctx.agentDefaultModel?.currentSelection?.()
+    /* 可选服务不能在未 inject 时直接取 ctx.agentDefaultModel：Cordis 会抛
+       “cannot get property without inject”；必须通过 ctx.get() 访问。 */
+    selection = ctx.get('agentDefaultModel')?.currentSelection?.()
   } catch {
     selection = undefined
   }
@@ -275,7 +276,7 @@ function apply(ctx, config) {
             // 这一段只给客户端读：插件配置在客户端拿不到，上限与模式跟着这份算好的
             // 结果一起送达，规则因此只有一份。用户看不见——工具卡片被客户端接管。
             type: 'text',
-            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.29', mode: history, fallback, auto, actions }),
+            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.30', mode: history, fallback, auto, actions }),
           },
         ]
       },
