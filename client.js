@@ -602,9 +602,13 @@ window.__ModuleLoader__.load({
     function createTail(ctx, t) {
       return function NextStepsTail(props) {
         const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
-        const endSeq = typeof props.seq === 'number'
-          ? props.seq
-          : typeof props.turn?.end?.seq === 'number' ? props.turn.end.seq : undefined
+        /* DSH 0.4's turn-tail owner passes `seq` as the closing assistant message's
+           sequence, not the turn end. A suggestion result produced after the prose
+           (the normal call order) sits between that message and `turn.end`, so use
+           the turn boundary first or it would never be found in this turn. */
+        const endSeq = typeof props.turn?.end?.seq === 'number'
+          ? props.turn.end.seq
+          : typeof props.seq === 'number' ? props.seq : undefined
         const startSeq = typeof props.turn?.start?.seq === 'number' ? props.turn.start.seq : undefined
         const turnNumber = typeof props.turn?.turn === 'number' ? props.turn.turn : undefined
 

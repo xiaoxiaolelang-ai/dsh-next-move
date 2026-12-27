@@ -75,8 +75,9 @@ dsh plugin add dsh-next-move
 - **Host 半**：注册 `suggest_next_steps` 工具，负责清洗（按立场去重、只留一个推荐、推荐置顶、`stop` 沉底、截断到上限），把算好的结果随工具结果一起交给客户端。
 - **不重复收尾**：当最新一条 assistant 消息已经有非空正文、且 `suggest_next_steps` 是这条消息里唯一的工具调用时，Host 调用 DSH 的 `exec.concludeTurn()`，本轮直接完成，不再请求第二次模型回复。模型仍可沿用「先调用工具、再写正文」：此时不结束本轮，工具结果会让模型补写正文且本轮不要再次调用。与其他工具同批、没有有效条目、旧宿主没有该 API、或取不到会话时也安全降级，避免空回答、误截断其他工具结果或报错。
 - **Client 半**：注册 `conversation.chat.turnTail` 渲染卡片，并用 `tool.call.toolview`（key `suggest_next_steps`）接管工具调用行、顺手采集一份兜底载荷；用宿主给的 `turn.start.seq` / `turn.end.seq` 定位本轮的工具结果。节点内部形状不是公开契约，所以按「数据段前缀」深搜而不是写死路径；万一认不出来，降级到采集器，且仍然只挂最新一轮。
+- **DSH 0.4 轮次边界**：DSH 0.4 的轮次尾部 `props.seq` 是收尾正文的消息序号，而 `suggest_next_steps` 常在正文之后调用；因此本轮结束边界优先取 `turn.end.seq`，仅旧宿主缺少该字段时才回落到 `props.seq`。这修复了正文之后调用工具时建议被漏认、退回自动生成的问题（0.1.32）。
 - **零依赖**：不 import 任何 `@deepseek-ai/*` 包（本地目录安装时那些包解析不到），工具用明文 JSON Schema 直接注册。
-- 声明 `engines.dsh >= 0.2.2-rc.1 <0.5.0-0`；当前 0.1.31 在 `0.4.0-rc.1` 上验证。
+- 声明 `engines.dsh >= 0.2.2-rc.1 <0.5.0-0`；当前 0.1.32 在 `0.4.0-rc.1` 上验证。
 
 ## 重启后为什么还能看到
 
@@ -142,4 +143,4 @@ When the latest assistant message already has visible text and `suggest_next_ste
 
 If a tool result carries an empty or entirely invalid `actions` list, the client treats the turn as having no usable suggestions and applies the same fallback instead of hiding the card.
 
-Requires DSH `>= 0.2.2-rc.1 <0.5.0-0`; version 0.1.31 is verified on `0.4.0-rc.1`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.
+Requires DSH `>= 0.2.2-rc.1 <0.5.0-0`; version 0.1.32 is verified on `0.4.0-rc.1`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.

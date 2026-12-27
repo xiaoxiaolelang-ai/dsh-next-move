@@ -223,7 +223,7 @@ console.log('OK  写入去重：内容没变就不写盘')
       { angle: 'cautious', label: '无理由' },
     ],
   ]])
-  const tree = settled({ sessionId: 'w', seq: 80, turn: turnB, useChat: (sel) => sel(snapWhy) })
+  const tree = settled({ sessionId: 'w', seq: 80, turn: { start: { seq: 60 }, end: { seq: 80 } }, useChat: (sel) => sel(snapWhy) })
   const flat = []
   const walk = (node) => {
     if (node === null || node === undefined || typeof node !== 'object') return
@@ -243,7 +243,7 @@ console.log('OK  写入去重：内容没变就不写盘')
     { angle: 'standard', label: 'K1' },
     { angle: 'cautious', label: 'K2' },
   ]]])
-  const tree = settled({ sessionId: 'k', seq: 100, turn: turnB, useChat: (sel) => sel(snapKeys) })
+  const tree = settled({ sessionId: 'k', seq: 100, turn: { start: { seq: 80 }, end: { seq: 100 } }, useChat: (sel) => sel(snapKeys) })
   assert.equal(typeof tree.props.onKeyDown, 'undefined', '键盘不能挂在容器上（收不到事件）')
   assert.ok(keyListeners.length > 0, '必须注册文档级 keydown 监听')
 
@@ -391,6 +391,35 @@ if (previousFetch === undefined) delete window.fetch
   })
   assert.deepEqual(labelsOf(tree).map((x) => x.label), ['形状兼容'], 'DSH 0.4 的 tool-call/tool-result 嵌套形状必须能找到本轮 payload')
   console.log('OK  DSH 0.4 ChatNode 形状：tool-call.data.root.content 里的 payload 可被识别')
+}
+
+// 16) DSH 0.4 的 turn-tail owner.seq 是最后一条正文的 seq，不是 turn/end；
+//     模型先写正文、再调用 suggest_next_steps 时，结果落在正文之后，仍必须归入本轮。
+{
+  const marker = MARKER + '\n' + JSON.stringify({
+    rev: 't', mode: 'latest', fallback: 'generic', auto: false,
+    actions: [{ angle: 'standard', label: '正文后调用' }],
+  })
+  const snapAfterProse = {
+    order: ['after-prose-user', 'after-prose-assistant', 'after-prose-tool'],
+    nodes: new Map([
+      ['after-prose-user', { kind: 'user', anchorSeq: 410, data: { content: { text: '继续' } } }],
+      ['after-prose-assistant', { kind: 'assistant-step', anchorSeq: 484, data: { blocks: [{ kind: 'text', text: '最终回答' }] } }],
+      ['after-prose-tool', {
+        kind: 'tool-call',
+        anchorSeq: 485,
+        data: { root: { kind: 'tool-result', callId: 'call-2', name: 'suggest_next_steps', content: [{ type: 'text', text: marker }], subCalls: [] } },
+      }],
+    ]),
+  }
+  const tree = settled({
+    sessionId: 'after-prose',
+    seq: 484,
+    turn: { turn: 5, start: { seq: 400 }, end: { seq: 490 } },
+    useChat: (sel) => sel(snapAfterProse),
+  })
+  assert.deepEqual(labelsOf(tree).map((x) => x.label), ['正文后调用'], '轮次边界必须取 turn.end.seq，正文之后调用的建议不能被漏掉')
+  console.log('OK  DSH 0.4 owner.seq 早于建议结果：仍按 turn.end.seq 找到本轮建议')
 }
 
 console.log('\nall checks passed')
