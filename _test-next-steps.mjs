@@ -422,4 +422,174 @@ if (previousFetch === undefined) delete window.fetch
   console.log('OK  DSH 0.4 owner.seq 早于建议结果：仍按 turn.end.seq 找到本轮建议')
 }
 
+// 17) 插件触发的后台轮次（如 meow-memory 记忆反思）没有真实 user 节点：
+//     不应显示通用建议，也不应请求自动补生成；普通用户轮次即使带记忆注入仍要正常。
+{
+  const previousFetch = window.fetch
+  let fetchCalls = 0
+  window.fetch = async () => { fetchCalls += 1; return { ok: false } }
+
+  // 先用一个真实轮次把 lastAuto 切回 true（0.4 形状的上一项测试设置成了 false）
+  const seedSnap = mk([[155, [{ angle: 'standard', label: '种子' }]]])
+  settled({
+    sessionId: 'reflect-seed',
+    seq: 160,
+    turn: { start: { seq: 150 }, end: { seq: 160 } },
+    useChat: (sel) => sel(seedSnap),
+  })
+
+  const snapReflect = {
+    order: ['reflect-trigger', 'reflect-assistant'],
+    nodes: new Map([
+      ['reflect-trigger', {
+        kind: 'turn-trigger',
+        anchorSeq: 170,
+        data: { source: { kind: 'plugin:meow-memory' }, content: [{ type: 'text', text: '[meow-memory-reflect] 记忆反思任务' }] },
+      }],
+      ['reflect-assistant', { kind: 'assistant-step', anchorSeq: 190, data: { blocks: [{ kind: 'text', text: '本轮记忆反思已完成' }] } }],
+    ]),
+  }
+  const reflectTree = settled({
+    sessionId: 'reflect',
+    seq: 190,
+    turn: { turn: 355, start: { seq: 160 }, end: { seq: 200 } },
+    useChat: (sel) => sel(snapReflect),
+  })
+  assert.equal(reflectTree, null, '记忆反思等插件触发的轮次不应渲染建议卡片')
+  assert.equal(fetchCalls, 0, '插件触发的轮次不得请求自动补生成')
+
+  // 规则与来源无关：定时任务等其他非用户触发也生成 turn-trigger，必须同样跳过。
+  const snapScheduled = {
+    order: ['sched-trigger', 'sched-assistant'],
+    nodes: new Map([
+      ['sched-trigger', {
+        kind: 'turn-trigger',
+        anchorSeq: 175,
+        data: { source: { kind: 'schedule' }, content: [{ type: 'text', text: '定时任务触发' }] },
+      }],
+      ['sched-assistant', { kind: 'assistant-step', anchorSeq: 195, data: { blocks: [{ kind: 'text', text: '定时任务完成' }] } }],
+    ]),
+  }
+  const scheduledTree = settled({
+    sessionId: 'scheduled-turn',
+    seq: 195,
+    turn: { turn: 357, start: { seq: 165 }, end: { seq: 210 } },
+    useChat: (sel) => sel(snapScheduled),
+  })
+  assert.equal(scheduledTree, null, '定时任务等任意非用户触发轮次都不应显示建议卡片')
+
+  // 旧宿主 / 注入路径可能把非用户触发呈现为 context 而不是 turn-trigger，也必须跳过。
+  const snapContextOnly = {
+    order: ['reflect-context-trigger', 'reflect-context-assistant'],
+    nodes: new Map([
+      ['reflect-context-trigger', {
+        kind: 'context',
+        anchorSeq: 175,
+        data: { source: { kind: 'plugin:meow-memory' }, content: [{ type: 'text', text: '[meow-memory-dream] 记忆总结' }] },
+      }],
+      ['reflect-context-assistant', { kind: 'assistant-step', anchorSeq: 195, data: { blocks: [{ kind: 'text', text: '总结完成' }] } }],
+    ]),
+  }
+  const contextOnlyTree = settled({
+    sessionId: 'context-only-turn',
+    seq: 195,
+    turn: { turn: 358, start: { seq: 165 }, end: { seq: 210 } },
+    useChat: (sel) => sel(snapContextOnly),
+  })
+  assert.equal(contextOnlyTree, null, 'context 形态的非用户后台轮次也不应显示建议卡片')
+  assert.equal(fetchCalls, 0, '任意非用户后台轮次都不得请求自动补生成')
+
+  const snapUserWithMemory = {
+    order: ['user-with-memory', 'memory-context'],
+    nodes: new Map([
+      ['user-with-memory', { kind: 'user', anchorSeq: 205, data: { content: { text: '继续' } } }],
+      ['memory-context', {
+        kind: 'context',
+        anchorSeq: 204,
+        data: { source: { kind: 'plugin:meow-memory' }, content: [{ type: 'text', text: '===== 长期记忆 =====' }] },
+      }],
+    ]),
+  }
+  const userTree = settled({
+    sessionId: 'reflect-user',
+    seq: 220,
+    turn: { turn: 356, start: { seq: 200 }, end: { seq: 220 } },
+    useChat: (sel) => sel(snapUserWithMemory),
+  })
+  assert.ok(userTree !== null, '带记忆注入的真实用户轮次仍应允许兜底建议')
+  assert.equal(labelsOf(userTree)[0].label, '继续', '带记忆注入的真实用户轮次仍走通用建议')
+
+  if (previousFetch === undefined) delete window.fetch
+  else window.fetch = previousFetch
+  console.log('OK  非用户触发轮次（plugin/schedule）：不显示通用建议也不补生成；真实用户轮次带记忆注入仍正常')
+}
+
+// 18) history: latest 的“最新一轮”必须忽略插件触发的后台轮次：
+//     记忆反思跑完后，上一个真实回复的建议卡片不能消失。
+{
+  const snapKeep = {
+    order: ['keep-payload', 'keep-reflect-trigger', 'keep-reflect-assistant'],
+    nodes: new Map([
+      ['keep-payload', payload(155, [{ angle: 'standard', label: '保留', recommended: true }])],
+      ['keep-reflect-trigger', {
+        kind: 'turn-trigger',
+        anchorSeq: 170,
+        data: { source: { kind: 'plugin:meow-memory' }, content: [{ type: 'text', text: '[meow-memory-reflect] 记忆反思任务' }] },
+      }],
+      ['keep-reflect-assistant', { kind: 'assistant-step', anchorSeq: 190, data: { blocks: [{ kind: 'text', text: '本轮记忆反思已完成' }] } }],
+    ]),
+  }
+  const userTurn = {
+    sessionId: 'reflect-keep',
+    seq: 160,
+    turn: { turn: 1, start: { seq: 150 }, end: { seq: 160 } },
+    useChat: (sel) => sel(snapKeep),
+  }
+  const before = settled(userTurn)
+  assert.deepEqual(labelsOf(before).map((x) => x.label), ['保留'], '真实回复应显示自己的建议')
+
+  const reflect = settled({
+    sessionId: 'reflect-keep',
+    seq: 190,
+    turn: { turn: 2, start: { seq: 160 }, end: { seq: 200 } },
+    useChat: (sel) => sel(snapKeep),
+  })
+  assert.equal(reflect, null, '记忆反思轮次本身不应显示建议')
+
+  const after = settled(userTurn)
+  assert.deepEqual(labelsOf(after).map((x) => x.label), ['保留'], '记忆反思结束后，上一个真实回复的建议不能消失')
+  console.log('OK  记忆反思结束后：上一个真实回复的建议仍保留（latest 忽略插件轮次）')
+}
+
+// 19) 同一规则覆盖其他来源：真实回复之后跑一个定时任务轮次，原建议卡片仍保留。
+{
+  const snapScheduleKeep = {
+    order: ['sched-keep-payload', 'sched-keep-trigger', 'sched-keep-assistant'],
+    nodes: new Map([
+      ['sched-keep-payload', payload(155, [{ angle: 'standard', label: '定时后保留', recommended: true }])],
+      ['sched-keep-trigger', {
+        kind: 'turn-trigger',
+        anchorSeq: 170,
+        data: { source: { kind: 'schedule' }, content: [{ type: 'text', text: '定时任务触发' }] },
+      }],
+      ['sched-keep-assistant', { kind: 'assistant-step', anchorSeq: 190, data: { blocks: [{ kind: 'text', text: '定时任务完成' }] } }],
+    ]),
+  }
+  const userTurn = {
+    sessionId: 'schedule-keep',
+    seq: 160,
+    turn: { turn: 1, start: { seq: 150 }, end: { seq: 160 } },
+    useChat: (sel) => sel(snapScheduleKeep),
+  }
+  assert.deepEqual(labelsOf(settled(userTurn)).map((x) => x.label), ['定时后保留'], '真实回复应显示自己的建议')
+  assert.equal(settled({
+    sessionId: 'schedule-keep',
+    seq: 190,
+    turn: { turn: 2, start: { seq: 160 }, end: { seq: 200 } },
+    useChat: (sel) => sel(snapScheduleKeep),
+  }), null, '定时任务轮次本身不应显示建议')
+  assert.deepEqual(labelsOf(settled(userTurn)).map((x) => x.label), ['定时后保留'], '定时任务结束后，上一个真实回复的建议不能消失')
+  console.log('OK  定时任务结束后：上一个真实回复的建议仍保留（规则与来源无关）')
+}
+
 console.log('\nall checks passed')

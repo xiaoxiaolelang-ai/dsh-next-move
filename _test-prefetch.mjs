@@ -133,4 +133,18 @@ const wait = () => new Promise((resolve) => setTimeout(resolve, 10))
   console.log('OK  无 connection：不注册预生成与路由，不抛错')
 }
 
+// 6) 插件触发的后台轮次（如 meow-memory 记忆反思）没有真实用户消息：不预生成。
+{
+  const reflectEvents = [
+    { type: 'turn/start', seq: 200, data: { turn: 8 } },
+    { type: 'user/message', seq: 201, data: { role: 'user', source: { kind: 'plugin:meow-memory' }, content: [{ type: 'text', text: '[meow-memory-reflect] 记忆反思任务' }] } },
+    { type: 'assistant/message', seq: 210, data: { turn: 8, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '本轮记忆反思已完成' }] } } },
+  ]
+  const h = makeHarness(reflectEvents)
+  h.emitTurnEnd(8)
+  await wait()
+  assert.equal(h.llmCalls.length, 0, '没有真实 user 消息的插件触发轮次不得预生成建议')
+  console.log('OK  插件触发的记忆反思轮次：不预生成建议')
+}
+
 console.log('\nprefetch checks passed')

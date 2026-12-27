@@ -70,6 +70,8 @@ dsh plugin add dsh-next-move
 
 如果 `suggest_next_steps` 的结果里 `actions` 为空或全部条目无效，客户端也按“本轮没有可用建议”处理并走同一套 fallback，不会因为拿到一个空 payload 就把整张卡片藏掉。
 
+非用户开启的后台轮次不会显示建议，也不会请求自动补生成（0.1.33 起）。DSH 把真实用户输入渲染为 `user` / `steering` 节点，把任何非用户消息开启的新轮次（meow-memory 的记忆反思 / 梦境、定时任务、重试等）渲染为 `turn-trigger`，部分旧路径或注入路径可能呈现为 `context`；判断只看这一结构规则，不依赖某个插件名或 `source.kind` 前缀。这样 `history: latest` 不会把通用建议挂到后台轮次，也不让它们被 meow-memory 的折叠卡片一起收进去；`history: latest` 的“最新一轮”同样忽略这些轮次，所以后台任务结束后，上一个真实回复的建议卡片仍然保留。
+
 ## 原理与兼容
 
 - **Host 半**：注册 `suggest_next_steps` 工具，负责清洗（按立场去重、只留一个推荐、推荐置顶、`stop` 沉底、截断到上限），把算好的结果随工具结果一起交给客户端。
@@ -77,7 +79,7 @@ dsh plugin add dsh-next-move
 - **Client 半**：注册 `conversation.chat.turnTail` 渲染卡片，并用 `tool.call.toolview`（key `suggest_next_steps`）接管工具调用行、顺手采集一份兜底载荷；用宿主给的 `turn.start.seq` / `turn.end.seq` 定位本轮的工具结果。节点内部形状不是公开契约，所以按「数据段前缀」深搜而不是写死路径；万一认不出来，降级到采集器，且仍然只挂最新一轮。
 - **DSH 0.4 轮次边界**：DSH 0.4 的轮次尾部 `props.seq` 是收尾正文的消息序号，而 `suggest_next_steps` 常在正文之后调用；因此本轮结束边界优先取 `turn.end.seq`，仅旧宿主缺少该字段时才回落到 `props.seq`。这修复了正文之后调用工具时建议被漏认、退回自动生成的问题（0.1.32）。
 - **零依赖**：不 import 任何 `@deepseek-ai/*` 包（本地目录安装时那些包解析不到），工具用明文 JSON Schema 直接注册。
-- 声明 `engines.dsh >= 0.2.2-rc.1 <0.5.0-0`；当前 0.1.32 在 `0.4.0-rc.1` 上验证。
+- 声明 `engines.dsh >= 0.2.2-rc.1 <0.5.0-0`；当前 0.1.33 在 `0.4.0-rc.1` 上验证。
 
 ## 重启后为什么还能看到
 
@@ -143,4 +145,6 @@ When the latest assistant message already has visible text and `suggest_next_ste
 
 If a tool result carries an empty or entirely invalid `actions` list, the client treats the turn as having no usable suggestions and applies the same fallback instead of hiding the card.
 
-Requires DSH `>= 0.2.2-rc.1 <0.5.0-0`; version 0.1.32 is verified on `0.4.0-rc.1`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.
+Turns not started by a human show no suggestions and never request auto-generation (since 0.1.33). DSH renders real user input as `user` / `steering` nodes, and any new turn opened by a non-user message (meow-memory reflection/dream, scheduled tasks, retries, etc.) as a `turn-trigger` (some legacy or injected paths may present it as `context`). The rule looks only at that structural distinction, not at a plugin name or a `source.kind` prefix. This keeps `history: latest` from placing generic suggestions on background turns and from letting meow-memory's fold card swallow them; `history: latest` also ignores those turns when choosing the newest one, so after a background task the previous real reply keeps its suggestion card.
+
+Requires DSH `>= 0.2.2-rc.1 <0.5.0-0`; version 0.1.33 is verified on `0.4.0-rc.1`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.

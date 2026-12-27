@@ -166,6 +166,7 @@ function readTurnForPrefetch(events, turn) {
   if (start < 0) return null
 
   let called = false
+  let hasUser = false
   let user = ''
   let assistant = ''
   for (let i = start + 1; i < events.length; i += 1) {
@@ -180,11 +181,12 @@ function readTurnForPrefetch(events, turn) {
          user/message events. Only the real user-authored message is the prompt. */
       const sourceKind = event.data?.source?.kind
       if (sourceKind !== undefined && sourceKind !== 'user') continue
+      hasUser = true
       const text = textFromContent(event.data?.content ?? event.data?.message?.content).trim()
       if (text !== '') user = text
     }
   }
-  return { called, user, assistant }
+  return { called, hasUser, user, assistant }
 }
 
 /** 模型漏调时补一次很小的调用；任何失败都返回 ok:false，由客户端回落通用建议。 */
@@ -325,7 +327,7 @@ function apply(ctx, config) {
             // 这一段只给客户端读：插件配置在客户端拿不到，上限与模式跟着这份算好的
             // 结果一起送达，规则因此只有一份。用户看不见——工具卡片被客户端接管。
             type: 'text',
-      text: MARKER + '\n' + JSON.stringify({ rev: '0.1.32', mode: history, fallback, auto, actions }),
+      text: MARKER + '\n' + JSON.stringify({ rev: '0.1.33', mode: history, fallback, auto, actions }),
           },
         ]
       },
@@ -358,7 +360,9 @@ function apply(ctx, config) {
     } catch {
       return
     }
-    if (info === null || info.called || info.assistant === '') return
+    /* Non-human background turns (plugins, schedules, retries, ...) have no
+       real user-authored message; never generate suggestions for them. */
+    if (info === null || info.called || info.assistant === '' || !info.hasUser) return
     const context = {
       user: info.user.slice(-CLIP_USER),
       assistant: info.assistant.slice(-CLIP_ASSISTANT),

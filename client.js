@@ -250,6 +250,38 @@ window.__ModuleLoader__.load({
       return undefined
     }
 
+    /**
+     * DSH 只把真实用户输入变成 `user` / `steering` 节点；由任何非用户消息开启的
+     * 新轮次（插件后台任务、定时任务、重试等）是 `turn-trigger` 节点，部分旧路径
+     * 或注入路径可能呈现为 `context`。建议只属于真实用户发起的轮次：没有 human
+     * 节点、但带 trigger / context 输入节点的轮次整体忽略。节点形状无法判断时保持
+     * 旧行为（不误伤旧宿主）。
+     */
+    function isAutomatedTurn(store, order, startSeq, endSeq, turnNumber) {
+      if (store === null || store === undefined || !Array.isArray(order)) return false
+      const hasRange = typeof startSeq === 'number' && typeof endSeq === 'number'
+      const hasTurn = typeof turnNumber === 'number'
+      if (!hasRange && !hasTurn) return false
+      const read = typeof store.get === 'function' ? (key) => store.get(key) : (key) => store[key]
+      let hasHuman = false
+      let hasTrigger = false
+      let hasContext = false
+      for (const key of order) {
+        let node
+        try { node = read(key) } catch { continue }
+        if (node === null || node === undefined) continue
+        const seq = nodeSeq(node)
+        const inRange = hasRange && typeof seq === 'number' && seq >= startSeq && seq <= endSeq
+        const location = node.location
+        const inTurn = hasTurn && (location?.kind === 'turn' || location?.kind === 'step') && location.turn?.turn === turnNumber
+        if (!inRange && !inTurn) continue
+        if (node.kind === 'user' || node.kind === 'steering') hasHuman = true
+        else if (node.kind === 'turn-trigger') hasTrigger = true
+        else if (node.kind === 'context') hasContext = true
+      }
+      return !hasHuman && (hasTrigger || hasContext)
+    }
+
     /** 命中过的节点对象记下来，同一个节点只深搜一次（节点快照是不可变的）。 */
     const payloadByNode = new WeakMap()
 
@@ -619,13 +651,17 @@ window.__ModuleLoader__.load({
           () => (useChat === undefined ? [] : buildIndex(store, order)),
           [useChat, store, order],
         )
+        const automatedTurn = React.useMemo(
+          () => (useChat === undefined ? false : isAutomatedTurn(store, order, startSeq, endSeq, turnNumber)),
+          [useChat, store, order, startSeq, endSeq, turnNumber],
+        )
         const readFallback = () => fallbackOf(sessionId)
         const readLatest = () => maxTailSeqOf(sessionId)
         const fallback = React.useSyncExternalStore(subscribeFallback, readFallback, readFallback)
         const latestEnd = React.useSyncExternalStore(subscribeTails, readLatest, readLatest)
 
         React.useEffect(() => {
-          if (typeof endSeq !== 'number' || sessionId === '') return undefined
+          if (typeof endSeq !== 'number' || sessionId === '' || automatedTurn) return undefined
           let set = tailSeqs.get(sessionId)
           if (set === undefined) {
             set = new Set()
@@ -638,7 +674,7 @@ window.__ModuleLoader__.load({
             if (set.size === 0) tailSeqs.delete(sessionId)
             notifyTails()
           }
-        }, [endSeq, sessionId])
+        }, [endSeq, sessionId, automatedTurn])
 
         const [pending, setPending] = React.useState('')
         const [sent, setSent] = React.useState('')
@@ -680,13 +716,13 @@ window.__ModuleLoader__.load({
         const previous = mode === 'stale' && payload === null && stored === null && isLatestTurn
           ? recallTail(sessionId, latestTailBefore(sessionId, endSeq))
           : null
-        const generic = mode === 'generic' && payload === null && stored === null && isLatestTurn
+        const generic = mode === 'generic' && payload === null && stored === null && isLatestTurn && !automatedTurn
           ? genericActions(t)
           : null
         /* 采集器兜底也要给后面的 generic/auto 兜底留路：
            之前这里在 index 为空时直接返回 fallback.payload，而它很可能是 null，
            于是整个 resolved 变成 null——连“通用建议”都被跳过，卡片就消失了。 */
-        const captured = (index.length === 0 || unattributable) && endSeq !== undefined && endSeq === latestEnd
+        const captured = !automatedTurn && (index.length === 0 || unattributable) && endSeq !== undefined && endSeq === latestEnd
           ? fallback.payload
           : null
         const resolved = payload ?? stored ?? captured ?? (previous !== null
@@ -701,6 +737,7 @@ window.__ModuleLoader__.load({
 
         /* 本轮模型漏调时，问宿主补一次（按轮缓存，避免重复花 token）。 */
         React.useEffect(() => {
+          if (automatedTurn) return undefined
           if (!lastAuto) return undefined
           /* 只有默认的 generic 兜底才补生成：
              none（用户要空着）与 stale（回显上一轮）都不该再花 token。 */
@@ -723,13 +760,13 @@ window.__ModuleLoader__.load({
           return () => {
             alive = false
           }
-        }, [payload, stored, isLatestTurn, sessionId, endSeq, startSeq, turnNumber, store, order])
+        }, [payload, stored, isLatestTurn, sessionId, endSeq, startSeq, turnNumber, store, order, automatedTurn])
 
         /* 这张卡片是否真的会渲染。**必须在这里算出来**：
            hook 不能放在下面那些 return null 之后——一旦某轮从"有建议"变成"没建议"，
            hook 数量就变了，React 会抛 "Rendered fewer hooks than expected"。 */
         const items = resolved === null ? [] : resolved.actions
-        const cardVisible = items.length > 0
+        const cardVisible = !automatedTurn && items.length > 0
           && !(resolved.mode === 'latest' && latestEnd !== undefined && endSeq !== latestEnd)
 
         /* 点击与键盘共用同一条路径：shift=true 只填草稿，否则直接发送。 */
