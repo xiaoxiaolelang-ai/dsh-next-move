@@ -349,18 +349,48 @@ console.log('OK  空 actions payload：回落通用建议，不让卡片消失')
   settled({
     sessionId: 'auto-context',
     seq: 140,
-    turn: { start: { seq: 100 }, end: { seq: 140 } },
+    turn: { turn: 4, start: { seq: 100 }, end: { seq: 140 } },
     useChat: (sel) => sel(snapContext),
   })
   await new Promise((resolve) => setTimeout(resolve, 10))
   assert.equal(bodies.length, 1, '没有 payload 的最新轮次必须发一次补生成请求')
+  assert.equal(bodies[0].sessionId, 'auto-context', '补生成请求必须带会话 id，宿主才能命中提前生成的结果')
+  assert.equal(bodies[0].turn, 4, '补生成请求必须带轮次号，宿主才能按轮命中缓存')
   assert.equal(bodies[0].user, userText, '必须用本轮的用户消息，而不是旧回复或代码块')
   assert.equal(bodies[0].assistant, finalText.slice(-1600), '必须用本轮最后一条可见 assistant 正文，并放宽截断到 1600 字')
   assert.ok(!bodies[0].assistant.includes('OLD-ASSISTANT'), '旧回答不能混进本轮上下文')
   assert.ok(!bodies[0].assistant.includes('CODE'), '代码块不能冒充本轮回答')
-  if (previousFetch === undefined) delete window.fetch
+if (previousFetch === undefined) delete window.fetch
   else window.fetch = previousFetch
   console.log('OK  自动补生成：取本轮最后一条 assistant 正文，长回答不被 700 字启发式筛掉')
+}
+
+// 15) DSH 0.4 的 ChatNode 形状：tool-call 节点的 data.root 是 tool-result，结果正文在 content，仍要能认出 payload
+{
+  const marker = MARKER + '\n' + JSON.stringify({
+    rev: 't', mode: 'latest', fallback: 'generic', auto: false,
+    actions: [{ angle: 'standard', label: '形状兼容' }],
+  })
+  const snapShape = {
+    order: ['shape-user', 'shape-tool', 'shape-assistant'],
+    nodes: new Map([
+      ['shape-user', { kind: 'user', anchorSeq: 110, data: { content: { text: '你好' } } }],
+      ['shape-tool', {
+        kind: 'tool-call',
+        anchorSeq: 170,
+        data: { root: { kind: 'tool-result', callId: 'call-1', name: 'suggest_next_steps', content: [{ type: 'text', text: marker }], subCalls: [] } },
+      }],
+      ['shape-assistant', { kind: 'assistant-step', anchorSeq: 190, data: { blocks: [{ kind: 'text', text: '最终回答' }] } }],
+    ]),
+  }
+  const tree = settled({
+    sessionId: 'shape-040',
+    seq: 190,
+    turn: { start: { seq: 100 }, end: { seq: 200 } },
+    useChat: (sel) => sel(snapShape),
+  })
+  assert.deepEqual(labelsOf(tree).map((x) => x.label), ['形状兼容'], 'DSH 0.4 的 tool-call/tool-result 嵌套形状必须能找到本轮 payload')
+  console.log('OK  DSH 0.4 ChatNode 形状：tool-call.data.root.content 里的 payload 可被识别')
 }
 
 console.log('\nall checks passed')

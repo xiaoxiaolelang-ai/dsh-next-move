@@ -62,7 +62,7 @@ dsh plugin add dsh-next-move
 
 即便如此，**模型仍有可能漏掉某一轮**。漏掉时按 `fallback` 配置兜底（只作用于最新一轮，历史轮次不会借上一轮的建议）：
 
-- `generic`（默认）：先让宿主用当前默认模型补生成一次建议（`auto: true` 时；走 `llm.stream`，最多 200 token、temperature 0、8 秒超时）。上下文取本轮最后一条可见 assistant 正文（最多 1600 字）和用户消息（最多 800 字），不按字符串长度猜。生成失败或 `auto: false` 时显示四条“通用建议”，界面会明确标注“通用建议（本轮模型未给）”，不会伪装成模型给的。
+- `generic`（默认）：先让宿主用当前默认模型补生成一次建议（`auto: true` 时；走 `llm.stream`，最多 200 token、temperature 0、8 秒超时）。宿主在每轮 `turn/end` 后直接从 Session 日志取最后一条可见 assistant 正文（最多 1600 字）和最后一条用户消息（最多 800 字）提前生成并按“会话 + 轮次”缓存；客户端请求时命中这份结果，不依赖会话页面当时是否挂载，也不重复调用模型。生成失败或 `auto: false` 时显示四条“通用建议”，界面会明确标注“通用建议（本轮模型未给）”，不会伪装成模型给的。
 - `stale`：显示上一轮的建议并标注“上轮建议”，不调用补生成。
 - `none`：本轮留空，不调用补生成。
 
@@ -76,7 +76,7 @@ dsh plugin add dsh-next-move
 - **不重复收尾**：当最新一条 assistant 消息已经有非空正文、且 `suggest_next_steps` 是这条消息里唯一的工具调用时，Host 调用 DSH 的 `exec.concludeTurn()`，本轮直接完成，不再请求第二次模型回复。模型仍可沿用「先调用工具、再写正文」：此时不结束本轮，工具结果会让模型补写正文且本轮不要再次调用。与其他工具同批、没有有效条目、旧宿主没有该 API、或取不到会话时也安全降级，避免空回答、误截断其他工具结果或报错。
 - **Client 半**：注册 `conversation.chat.turnTail` 渲染卡片，并用 `tool.call.toolview`（key `suggest_next_steps`）接管工具调用行、顺手采集一份兜底载荷；用宿主给的 `turn.start.seq` / `turn.end.seq` 定位本轮的工具结果。节点内部形状不是公开契约，所以按「数据段前缀」深搜而不是写死路径；万一认不出来，降级到采集器，且仍然只挂最新一轮。
 - **零依赖**：不 import 任何 `@deepseek-ai/*` 包（本地目录安装时那些包解析不到），工具用明文 JSON Schema 直接注册。
-- 声明 `engines.dsh >= 0.2.2-rc.1`；当前 0.1.30 在 `0.3.0-rc.5` 上验证。
+- 声明 `engines.dsh >= 0.2.2-rc.1 <0.5.0-0`；当前 0.1.31 在 `0.4.0-rc.1` 上验证。
 
 ## 重启后为什么还能看到
 
@@ -94,11 +94,12 @@ dsh plugin add dsh-next-move
 
 ## 开发与自检
 
-`_test-*.mjs` 都在本包目录内、零依赖，路径按脚本自身位置解析，逐个用 `node` 执行即可（当前 10 个套件）：
+`_test-*.mjs` 都在本包目录内、零依赖，路径按脚本自身位置解析，逐个用 `node` 执行即可（当前 11 个套件）：
 
 - `_test-next-steps.mjs`：假 React 驱动真实组件，覆盖逐轮投影、`latest`/`all`、版式、缓存、跨会话隔离、采集兜底、空节点下的通用建议、`auto:false` 不请求补生成、空 payload 回落与本轮最后一条正文的补生成上下文。
-- `_test-generate.mjs`：用 DSH 0.3.0-rc.5 的真实流形状（顶层 `system`、`content` 块数组、`text-delta`/`block-end`）验证补生成请求与解析。
+- `_test-generate.mjs`：用 DSH 0.3.0-rc.5 / 0.4.0-rc.1 的真实流形状（顶层 `system`、`content` 块数组、`text-delta`/`block-end`）验证补生成请求与解析。
 - `_test-host.mjs`：假 ctx 跑 Host 半边，验证工具注册、常驻提示 section 顺序、payload 的 `auto` 标记、`prompt: off`。
+- `_test-prefetch.mjs`：验证 `turn/end` 后按会话 + 轮次预生成并缓存，客户端路由复用结果；已调用工具、子 agent、无 connection 时不重复生成。
 - 其余：`_test-actions.mjs`（点击/重试/Shift 追加）、`_test-normalize.mjs`（动作清洗）、`_test-keyboard.mjs`（快捷键）、`_test-load.mjs`（可选 connection 与自动路由注册）、`_test-hooks.mjs`、`_test-styles.mjs`、`_test-version.mjs`。
 
 ## License
@@ -141,4 +142,4 @@ When the latest assistant message already has visible text and `suggest_next_ste
 
 If a tool result carries an empty or entirely invalid `actions` list, the client treats the turn as having no usable suggestions and applies the same fallback instead of hiding the card.
 
-Requires DSH `>= 0.2.2-rc.1`; version 0.1.30 is verified on `0.3.0-rc.5`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.
+Requires DSH `>= 0.2.2-rc.1 <0.5.0-0`; version 0.1.31 is verified on `0.4.0-rc.1`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.

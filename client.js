@@ -218,15 +218,16 @@ window.__ModuleLoader__.load({
       }
     }
 
-    async function requestAutoActions(context) {
+    async function requestAutoActions(context, identity) {
       const request = typeof window !== 'undefined' && typeof window.fetch === 'function' ? window.fetch.bind(window) : null
       if (request === null) return null
       try {
+        const body = identity === undefined ? context : { ...context, ...identity }
         const response = await request(GENERATE_URL, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify(context),
+          body: JSON.stringify(body),
         })
         if (!response.ok) return null
         const data = await response.json()
@@ -605,6 +606,7 @@ window.__ModuleLoader__.load({
           ? props.seq
           : typeof props.turn?.end?.seq === 'number' ? props.turn.end.seq : undefined
         const startSeq = typeof props.turn?.start?.seq === 'number' ? props.turn.start.seq : undefined
+        const turnNumber = typeof props.turn?.turn === 'number' ? props.turn.turn : undefined
 
         const useChat = typeof props.useChat === 'function' ? props.useChat : undefined
         const order = useChat === undefined ? undefined : useChat((snapshot) => snapshot.order)
@@ -709,7 +711,7 @@ window.__ModuleLoader__.load({
           }
           let alive = true
           const context = collectContext(store, order, startSeq, endSeq, { steps: 2000 })
-          void requestAutoActions(context).then((actions) => {
+          void requestAutoActions(context, { sessionId, turn: turnNumber }).then((actions) => {
             if (!alive || actions === null) return
             writeAutoCache(key, actions)
             setAutoActions(actions)
@@ -717,7 +719,7 @@ window.__ModuleLoader__.load({
           return () => {
             alive = false
           }
-        }, [payload, stored, isLatestTurn, sessionId, endSeq, startSeq, store, order])
+        }, [payload, stored, isLatestTurn, sessionId, endSeq, startSeq, turnNumber, store, order])
 
         /* 这张卡片是否真的会渲染。**必须在这里算出来**：
            hook 不能放在下面那些 return null 之后——一旦某轮从"有建议"变成"没建议"，

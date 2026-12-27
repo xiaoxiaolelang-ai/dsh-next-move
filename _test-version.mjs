@@ -15,6 +15,9 @@ const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
 const host = readFileSync('index.js', 'utf8')
 const client = readFileSync('client.js', 'utf8')
 
+/* 0) DSH 兼容范围：已验证到 0.4.x，不能自动声称兼容未来破坏性版本 */
+assert.strictEqual(pkg.engines?.dsh, '>=0.2.2-rc.1 <0.5.0-0', 'engines.dsh 应在验证 0.4.0-rc.1 后限定上限')
+
 /* 1. version ↔ rev */
 const revMatches = [...host.matchAll(/rev:\s*'([^']+)'/g)].map((m) => m[1])
 assert.ok(revMatches.length > 0, 'index.js 里应能找到 rev 字面量')

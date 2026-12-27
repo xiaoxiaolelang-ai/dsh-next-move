@@ -138,6 +138,55 @@ function extractActions(text) {
   }
 }
 
+/** Extract the visible text blocks from one session message's content. */
+function textFromContent(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  let text = ''
+  for (const block of content) {
+    if (block?.type === 'text' && typeof block.text === 'string') text += block.text
+  }
+  return text
+}
+
+/**
+ * The turn's last visible assistant text and last user message, directly from
+ * the durable Session log. Also reports whether the model already called our
+ * tool in this turn. Returns null when the turn boundary is not in the loaded
+ * window; the client-side context path remains the fallback in that case.
+ */
+function readTurnForPrefetch(events, turn) {
+  let start = -1
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    if (events[i]?.type === 'turn/start' && events[i].data?.turn === turn) {
+      start = i
+      break
+    }
+  }
+  if (start < 0) return null
+
+  let called = false
+  let user = ''
+  let assistant = ''
+  for (let i = start + 1; i < events.length; i += 1) {
+    const event = events[i]
+    if (event?.type === 'tool/call' && event.data?.name === 'suggest_next_steps') {
+      called = true
+    } else if (event?.type === 'assistant/message') {
+      const text = textFromContent(event.data?.message?.content).trim()
+      if (text !== '') assistant = text
+    } else if (event?.type === 'user/message') {
+      /* Runtime context, time notices, skill catalogs and CUA notices also arrive as
+         user/message events. Only the real user-authored message is the prompt. */
+      const sourceKind = event.data?.source?.kind
+      if (sourceKind !== undefined && sourceKind !== 'user') continue
+      const text = textFromContent(event.data?.content ?? event.data?.message?.content).trim()
+      if (text !== '') user = text
+    }
+  }
+  return { called, user, assistant }
+}
+
 /** 模型漏调时补一次很小的调用；任何失败都返回 ok:false，由客户端回落通用建议。 */
 async function generateActions(ctx, body) {
   const llm = ctx.get('llm')
@@ -276,7 +325,7 @@ function apply(ctx, config) {
             // 这一段只给客户端读：插件配置在客户端拿不到，上限与模式跟着这份算好的
             // 结果一起送达，规则因此只有一份。用户看不见——工具卡片被客户端接管。
             type: 'text',
-            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.30', mode: history, fallback, auto, actions }),
+            text: MARKER + '\n' + JSON.stringify({ rev: '0.1.31', mode: history, fallback, auto, actions }),
           },
         ]
       },
@@ -290,11 +339,58 @@ function apply(ctx, config) {
 
   /* 模型漏调时，客户端来这里要一份"补生成"的建议；失败就回落到通用建议。 */
   /* connection 是可选依赖：没有它（旧宿主/测试环境）就只跳过补生成，工具照常可用。 */
+
+  /* turn/end 后立即生成并缓存本轮漏掉的建议：不依赖客户端已挂载，页面切走也能完成。 */
+  const prefetched = new Map()
+  const MAX_PREFETCHED = 64
+  const prefetchKey = (sessionId, turn) => sessionId + '|' + turn
+  const schedulePrefetch = (session, turn) => {
+    if (session === null || session === undefined || typeof turn !== 'number') return
+    const sessionId = typeof session.id === 'string' ? session.id : ''
+    if (sessionId === '') return
+    const key = prefetchKey(sessionId, turn)
+    if (prefetched.has(key)) return
+    let info = null
+    try {
+      if (typeof session.snapshotEvents !== 'function') return
+      if (session.header?.origin === 'subagent') return
+      info = readTurnForPrefetch(session.snapshotEvents(), turn)
+    } catch {
+      return
+    }
+    if (info === null || info.called || info.assistant === '') return
+    const context = {
+      user: info.user.slice(-CLIP_USER),
+      assistant: info.assistant.slice(-CLIP_ASSISTANT),
+    }
+    const pending = (async () => {
+      try {
+        return await generateActions(ctx, context)
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+      }
+    })()
+    prefetched.set(key, pending)
+    while (prefetched.size > MAX_PREFETCHED) prefetched.delete(prefetched.keys().next().value)
+  }
+
+  const registerPrefetch = (child) => {
+    if (typeof child.on !== 'function') return
+    child.effect(
+      () =>
+        child.on('session/event', (session, event) => {
+          if (event?.type !== 'turn/end' || event.data?.reason?.kind !== 'completed') return
+          try { schedulePrefetch(session, event.data?.turn) } catch {}
+        }),
+      'dsh-next-move: prefetch missing suggestions',
+    )
+  }
+
   const registerGenerate = (child) => {
     const connection = child.connection ?? child.get?.('connection')
-    if (connection === undefined || connection === null) return
-    if (connection.fetch === undefined || connection.fetch === null) return
-    if (typeof connection.fetch.register !== 'function') return
+    if (connection === undefined || connection === null) return false
+    if (connection.fetch === undefined || connection.fetch === null) return false
+    if (typeof connection.fetch.register !== 'function') return false
     child.effect(
       () =>
         connection.fetch.register({
@@ -311,7 +407,13 @@ function apply(ctx, config) {
                 headers: { 'content-type': 'application/json' },
               })
             }
-            return new Response(JSON.stringify(await generateActions(ctx, body)), {
+            const key = typeof body?.sessionId === 'string' && typeof body?.turn === 'number'
+              ? prefetchKey(body.sessionId, body.turn)
+              : ''
+            const result = key !== '' && prefetched.has(key)
+              ? await prefetched.get(key)
+              : await generateActions(ctx, body)
+            return new Response(JSON.stringify(result), {
               status: 200,
               headers: { 'content-type': 'application/json' },
             })
@@ -319,11 +421,12 @@ function apply(ctx, config) {
         }),
       'dsh-next-move: generate route',
     )
+    return true
   }
 
   if (auto === true) {
     try {
-      registerGenerate(ctx)
+      if (registerGenerate(ctx) && fallback === 'generic') registerPrefetch(ctx)
     } catch {
       /* 补生成不是关键路径：注册失败也不能影响工具与卡片。 */
     }
