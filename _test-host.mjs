@@ -56,32 +56,33 @@ const words = state.section.text.trim().split(/\s+/).length
 assert.ok(words <= 200, '提示词必须保持精简，当前 ' + words + ' 词')
 console.log('OK  常驻指令：order=10250，' + words + ' 词，无场景绑定，要求每轮调用 + 落到具体对象 + 禁止凑数')
 
-// 3) 渲染交回给客户端的第二段必须带 MARKER，且是算好的顺序
-const rendered = state.tool.output.render({ actions: [
+// 3) 模型可见的 render 只留最小提示；UI 数据走 tool/result.meta，不再进入模型上下文
+const actionsForRender = [
   { angle: 'stop', label: '先不做' },
   { angle: 'standard', label: '照做', recommended: true },
-] })
-assert.equal(rendered.length, 2)
+]
+const rendered = state.tool.output.render({ actions: actionsForRender })
+assert.equal(rendered.length, 1, '模型可见结果只剩一段提示，不能再带 UI JSON')
 assert.equal(rendered[0].type, 'text')
 assert.ok(rendered[0].text.includes('do not call suggest_next_steps again'), '工具结果必须告诉模型不要在未结束的轮次里重复调用')
+assert.ok(!JSON.stringify(rendered).includes('dsh-next-move/v1'), '模型上下文里不能再出现 dsh-next-move marker')
 assert.ok(state.tool.description.includes('after the prose, and only after all work for this turn is complete'), '工具描述必须要求完成全部工作后再调用，同时不禁止先工具后正文')
 assert.ok(!state.tool.description.includes('tool-only'), '工具描述也不能禁止先调用再写正文')
-const marker = rendered[1].text
-assert.ok(marker.startsWith('dsh-next-move/v1\n'), 'marker prefix')
-const payload = JSON.parse(marker.slice('dsh-next-move/v1\n'.length))
+assert.equal(typeof state.tool.output.presentationMeta, 'function', '必须用 presentationMeta 把 UI 数据落到非模型可见的 meta')
+const payload = state.tool.output.presentationMeta({ actions: actionsForRender })
+assert.equal(payload.marker, 'dsh-next-move/v1')
 assert.equal(payload.mode, 'latest')
-assert.equal(payload.auto, true, '默认 auto=true 必须随 marker 下发')
+assert.equal(payload.auto, true, '默认 auto=true 必须随 meta 下发')
 assert.deepEqual(payload.actions.map((a) => a.label), ['照做', '先不做'])
-console.log('OK  render：MARKER 正确，推荐置顶 / stop 沉底，mode=latest')
+console.log('OK  render/presentationMeta：模型只看到短提示；meta 带 marker、推荐置顶 / stop 沉底、mode=latest')
 
-// 3b) auto: false 必须通过 marker 告诉客户端，避免客户端继续请求一条不存在的补生成路由
+// 3b) auto: false 必须通过 meta 告诉客户端，避免客户端继续请求一条不存在的补生成路由
 {
   const { ctx: c4, state: s4 } = makeCtx({ systemPrompt })
   mod.apply(c4, { auto: false })
-  const renderedOff = s4.tool.output.render({ actions: [{ angle: 'standard', label: 'x' }] })
-  const payloadOff = JSON.parse(renderedOff[1].text.slice('dsh-next-move/v1\n'.length))
-  assert.equal(payloadOff.auto, false, 'auto:false 必须随 marker 下发，客户端不能默认当成 true')
-  console.log('OK  render：auto:false 正确随 marker 下发')
+  const payloadOff = s4.tool.output.presentationMeta({ actions: [{ angle: 'standard', label: 'x' }] })
+  assert.equal(payloadOff.auto, false, 'auto:false 必须随 meta 下发，客户端不能默认当成 true')
+  console.log('OK  presentationMeta：auto:false 正确随 meta 下发')
 }
 
 // 4) execute 的 shown 语义
@@ -178,6 +179,37 @@ console.log('OK  execute：有可用条目 true，空/全非法 false')
   assert.deepEqual(invalid.result, { shown: false })
   assert.equal(invalid.concluded, 0, '没有可展示的条目时也不结束本轮，避免把无效建议静默变成空回答')
   console.log('OK  concludeTurn：有正文且唯一调用才结束；裸调用/多工具/无有效条目/旧宿主/无会话都安全降级')
+}
+
+// 4c) 事件增量跟踪路径：会话不提供同步 snapshotEvents 时，concludeTurn 仍可用
+{
+  let listener = null
+  let tool = null
+  const session = { id: 'agent-1', header: {} }
+  const ctx = {
+    tools: { register: (def) => { tool = def } },
+    get: (name) => name === 'sessions' ? { get: (id) => (id === 'agent-1' ? session : undefined) }
+      : name === 'systemPrompt' ? systemPrompt : undefined,
+    effect: (fn) => fn(),
+    on: (name, fn) => {
+      if (name === 'session/event') listener = fn
+      return () => {}
+    },
+  }
+  mod.apply(ctx, { prompt: 'off' })
+  assert.equal(typeof listener, 'function', '必须注册 session/event 增量监听')
+  listener(session, { type: 'turn/start', data: { turn: 1 } })
+  listener(session, { type: 'assistant/message', data: { turn: 1, message: { content: [
+    { type: 'text', text: '最终回答' },
+    { type: 'tool-call', name: 'suggest_next_steps' },
+  ] } } })
+  let count = 0
+  await tool.execute(
+    { actions: [{ angle: 'standard', label: '继续' }] },
+    { agent: { id: 'agent-1' }, concludeTurn: () => { count += 1 } },
+  )
+  assert.equal(count, 1, '事件跟踪路径必须识别当前消息并结束本轮，不依赖 snapshotEvents')
+  console.log('OK  concludeTurn：通过 session/event 增量跟踪判定，无需同步读取整份日志')
 }
 
 // 5) prompt: off 或宿主没有 systemPrompt 时不注册 section，且不抛

@@ -34,6 +34,7 @@ function makeHarness(events, options = {}) {
         },
       }
       if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'p', model: 'm' }) }
+      if (name === 'sessionProjections') return options.sessionProjections
       if (name === 'connection') return options.connection === null ? undefined : connection
       if (name === 'systemPrompt') return { section: () => () => {} }
       return undefined
@@ -50,7 +51,14 @@ function makeHarness(events, options = {}) {
   return {
     routes,
     llmCalls,
-    emitTurnEnd: (turn, reason = 'completed') => sessionEvent?.(session, { type: 'turn/end', data: { turn, reason: { kind: reason } } }),
+    emitTurnEnd: (turn, reason = 'completed') => {
+      /* Replay the turn's committed events into the session/event listener before turn/end. */
+      for (const event of events) {
+        if (event.type === 'turn/end') continue
+        sessionEvent?.(session, event)
+      }
+      sessionEvent?.(session, { type: 'turn/end', data: { turn, reason: { kind: reason } } })
+    },
   }
 }
 
@@ -145,6 +153,27 @@ const wait = () => new Promise((resolve) => setTimeout(resolve, 10))
   await wait()
   assert.equal(h.llmCalls.length, 0, '没有真实 user 消息的插件触发轮次不得预生成建议')
   console.log('OK  插件触发的记忆反思轮次：不预生成建议')
+}
+
+// 7) 补生成优先使用会话当前模型（modelSelection 投影），而不是全局默认模型。
+{
+  const h = makeHarness(events, {
+    sessionProjections: {
+      getProjections: (_session, keys) => {
+        assert.deepEqual([...keys], ['modelSelection'])
+        return { values: { modelSelection: {
+          lastUsed: { provider: 'old-provider', model: 'old-model' },
+          next: { provider: 'session-provider', model: 'session-model' },
+        } } }
+      },
+    },
+  })
+  h.emitTurnEnd(turnEnd)
+  await wait()
+  assert.equal(h.llmCalls.length, 1, '缺少建议时仍应补生成一次')
+  assert.equal(h.llmCalls[0].provider, 'session-provider', '应优先使用会话当前模型')
+  assert.equal(h.llmCalls[0].model, 'session-model', '应优先使用会话当前模型')
+  console.log('OK  补生成：优先使用会话当前 modelSelection，缺失时回落默认模型')
 }
 
 console.log('\nprefetch checks passed')

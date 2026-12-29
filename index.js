@@ -149,58 +149,32 @@ function textFromContent(content) {
   return text
 }
 
-/**
- * The turn's last visible assistant text and last user message, directly from
- * the durable Session log. Also reports whether the model already called our
- * tool in this turn. Returns null when the turn boundary is not in the loaded
- * window; the client-side context path remains the fallback in that case.
- */
-function readTurnForPrefetch(events, turn) {
-  let start = -1
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    if (events[i]?.type === 'turn/start' && events[i].data?.turn === turn) {
-      start = i
-      break
+/** Resolve the model used for a background fallback suggestion. */
+function resolveGenerationSelection(ctx, session) {
+  try {
+    const projections = ctx.get('sessionProjections')
+    if (session !== null && session !== undefined && projections !== null && projections !== undefined
+      && typeof projections.getProjections === 'function') {
+      const view = projections.getProjections(session, ['modelSelection'])?.values?.modelSelection
+      const picked = view?.next ?? view?.lastUsed
+      if (picked !== null && picked !== undefined
+        && typeof picked.provider === 'string' && typeof picked.model === 'string') return picked
     }
-  }
-  if (start < 0) return null
-
-  let called = false
-  let hasUser = false
-  let user = ''
-  let assistant = ''
-  for (let i = start + 1; i < events.length; i += 1) {
-    const event = events[i]
-    if (event?.type === 'tool/call' && event.data?.name === 'suggest_next_steps') {
-      called = true
-    } else if (event?.type === 'assistant/message') {
-      const text = textFromContent(event.data?.message?.content).trim()
-      if (text !== '') assistant = text
-    } else if (event?.type === 'user/message') {
-      /* Runtime context, time notices, skill catalogs and CUA notices also arrive as
-         user/message events. Only the real user-authored message is the prompt. */
-      const sourceKind = event.data?.source?.kind
-      if (sourceKind !== undefined && sourceKind !== 'user') continue
-      hasUser = true
-      const text = textFromContent(event.data?.content ?? event.data?.message?.content).trim()
-      if (text !== '') user = text
-    }
-  }
-  return { called, hasUser, user, assistant }
-}
-
-/** 模型漏调时补一次很小的调用；任何失败都返回 ok:false，由客户端回落通用建议。 */
-async function generateActions(ctx, body) {
-  const llm = ctx.get('llm')
-  if (llm === undefined || llm === null || typeof llm.stream !== 'function') return { ok: false, reason: 'no-llm' }
-  let selection
+  } catch {}
   try {
     /* 可选服务不能在未 inject 时直接取 ctx.agentDefaultModel：Cordis 会抛
        “cannot get property without inject”；必须通过 ctx.get() 访问。 */
-    selection = ctx.get('agentDefaultModel')?.currentSelection?.()
+    return ctx.get('agentDefaultModel')?.currentSelection?.()
   } catch {
-    selection = undefined
+    return undefined
   }
+}
+
+/** 模型漏调时补一次很小的调用；任何失败都返回 ok:false，由客户端回落通用建议。 */
+async function generateActions(ctx, body, session) {
+  const llm = ctx.get('llm')
+  if (llm === undefined || llm === null || typeof llm.stream !== 'function') return { ok: false, reason: 'no-llm' }
+  const selection = resolveGenerationSelection(ctx, session)
   if (selection === undefined || selection === null || typeof selection.provider !== 'string' || typeof selection.model !== 'string') {
     return { ok: false, reason: 'no-model' }
   }
@@ -247,30 +221,36 @@ async function generateActions(ctx, body) {
  * 所以只有「当前消息有正文，且 suggest_next_steps 是这条消息唯一的工具调用」时才结束本轮。
  * 取不到会话或旧宿主没有 concludeTurn 时一律返回 false，安全降级。
  */
-function canConcludeTurn(ctx, exec) {
+function canConcludeTurn(ctx, exec, trackedTurns) {
   if (exec === null || exec === undefined || typeof exec.concludeTurn !== 'function') return false
   try {
     const sessions = ctx.get('sessions')
     const session = sessions?.get?.(exec.agent?.id)
-    if (session === null || session === undefined || typeof session.snapshotEvents !== 'function') return false
-    const events = session.snapshotEvents()
-    for (let i = events.length - 1; i >= 0; i -= 1) {
-      const event = events[i]
-      if (event?.type !== 'assistant/message') continue
-      const content = event.data?.message?.content
-      if (!Array.isArray(content)) return false
-      let hasText = false
-      let calls = 0
-      let hasOurCall = false
-      for (const block of content) {
-        if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') hasText = true
-        else if (block?.type === 'tool-call') {
-          calls += 1
-          if (block.name === 'suggest_next_steps') hasOurCall = true
-        }
+    if (session === null || session === undefined) return false
+    let content
+    const tracked = trackedTurns?.get?.(session)
+    if (tracked !== undefined && Array.isArray(tracked.lastAssistant)) {
+      content = tracked.lastAssistant
+    } else if (typeof session.snapshotEvents === 'function') {
+      const events = session.snapshotEvents()
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        if (events[i]?.type !== 'assistant/message') continue
+        content = events[i].data?.message?.content
+        break
       }
-      return hasText && calls === 1 && hasOurCall
     }
+    if (!Array.isArray(content)) return false
+    let hasText = false
+    let calls = 0
+    let hasOurCall = false
+    for (const block of content) {
+      if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') hasText = true
+      else if (block?.type === 'tool-call') {
+        calls += 1
+        if (block.name === 'suggest_next_steps') hasOurCall = true
+      }
+    }
+    return hasText && calls === 1 && hasOurCall
   } catch {}
   return false
 }
@@ -323,18 +303,23 @@ function apply(ctx, config) {
               ? 'Suggestions are visible to the user under your reply. If this turn has not ended, write the final reply now; do not call suggest_next_steps again this turn.'
               : 'No suggestions were shown: every entry was missing a usable label.',
           },
-          {
-            // 这一段只给客户端读：插件配置在客户端拿不到，上限与模式跟着这份算好的
-            // 结果一起送达，规则因此只有一份。用户看不见——工具卡片被客户端接管。
-            type: 'text',
-      text: MARKER + '\n' + JSON.stringify({ rev: '0.1.33', mode: history, fallback, auto, actions }),
-          },
         ]
       },
+      /* Presentation-only data: persisted on tool/result.meta for Host presenters and
+         Client renderers, never sent to the model. Keeps the suggestion JSON out of
+         the model context while remaining replayable from the Session log. */
+      presentationMeta: (args) => ({
+        marker: MARKER,
+        rev: '0.1.34',
+        mode: history,
+        fallback,
+        auto,
+        actions: normalizeActions(args?.actions, maxActions),
+      }),
     },
     async execute(args, exec) {
       const shown = normalizeActions(args?.actions, maxActions).length > 0
-      if (shown && canConcludeTurn(ctx, exec)) exec.concludeTurn()
+      if (shown && canConcludeTurn(ctx, exec, trackedTurns)) exec.concludeTurn()
       return { shown }
     },
   })
@@ -346,20 +331,65 @@ function apply(ctx, config) {
   const prefetched = new Map()
   const MAX_PREFETCHED = 64
   const prefetchKey = (sessionId, turn) => sessionId + '|' + turn
-  const schedulePrefetch = (session, turn) => {
+  /** Incremental per-session turn context from committed events; avoids reading the full log on every turn/end. */
+  const trackedTurns = new WeakMap()
+  const trackTurnEvent = (session, event) => {
+    if (session === null || typeof session !== 'object' || event === null || typeof event !== 'object') return undefined
+    let state = trackedTurns.get(session)
+    if (state === undefined) {
+      state = { currentTurn: undefined, turns: new Map(), lastAssistant: null }
+      trackedTurns.set(session, state)
+    }
+    const type = event.type
+    if (type === 'turn/start') {
+      const started = event.data?.turn
+      if (typeof started === 'number') {
+        state.currentTurn = started
+        state.turns.set(started, { called: false, hasUser: false, user: '', assistant: '' })
+      }
+      return undefined
+    }
+    const turn = typeof event.data?.turn === 'number' ? event.data.turn : state.currentTurn
+    if (type === 'turn/end') {
+      if (typeof turn === 'number') {
+        const info = state.turns.get(turn)
+        state.turns.delete(turn)
+        if (state.currentTurn === turn) state.currentTurn = undefined
+        return info
+      }
+      return undefined
+    }
+    if (typeof turn !== 'number') return undefined
+    let info = state.turns.get(turn)
+    if (info === undefined) {
+      info = { called: false, hasUser: false, user: '', assistant: '' }
+      state.turns.set(turn, info)
+    }
+    if (type === 'tool/call') {
+      if (event.data?.name === 'suggest_next_steps') info.called = true
+    } else if (type === 'assistant/message') {
+      if (Array.isArray(event.data?.message?.content)) state.lastAssistant = event.data.message.content
+      const text = textFromContent(event.data?.message?.content).trim()
+      if (text !== '') info.assistant = text
+    } else if (type === 'user/message') {
+      /* Runtime context, time notices, skill catalogs and CUA notices also arrive as
+         user/message events. Only the real user-authored message is the prompt. */
+      const sourceKind = event.data?.source?.kind
+      if (sourceKind === undefined || sourceKind === 'user') {
+        info.hasUser = true
+        const text = textFromContent(event.data?.content ?? event.data?.message?.content).trim()
+        if (text !== '') info.user = text
+      }
+    }
+    return undefined
+  }
+  const schedulePrefetch = (session, turn, info) => {
     if (session === null || session === undefined || typeof turn !== 'number') return
     const sessionId = typeof session.id === 'string' ? session.id : ''
     if (sessionId === '') return
     const key = prefetchKey(sessionId, turn)
     if (prefetched.has(key)) return
-    let info = null
-    try {
-      if (typeof session.snapshotEvents !== 'function') return
-      if (session.header?.origin === 'subagent') return
-      info = readTurnForPrefetch(session.snapshotEvents(), turn)
-    } catch {
-      return
-    }
+    if (session.header?.origin === 'subagent') return
     /* Non-human background turns (plugins, schedules, retries, ...) have no
        real user-authored message; never generate suggestions for them. */
     if (info === null || info.called || info.assistant === '' || !info.hasUser) return
@@ -369,25 +399,13 @@ function apply(ctx, config) {
     }
     const pending = (async () => {
       try {
-        return await generateActions(ctx, context)
+        return await generateActions(ctx, context, session)
       } catch (error) {
         return { ok: false, reason: error instanceof Error ? error.message : String(error) }
       }
     })()
     prefetched.set(key, pending)
     while (prefetched.size > MAX_PREFETCHED) prefetched.delete(prefetched.keys().next().value)
-  }
-
-  const registerPrefetch = (child) => {
-    if (typeof child.on !== 'function') return
-    child.effect(
-      () =>
-        child.on('session/event', (session, event) => {
-          if (event?.type !== 'turn/end' || event.data?.reason?.kind !== 'completed') return
-          try { schedulePrefetch(session, event.data?.turn) } catch {}
-        }),
-      'dsh-next-move: prefetch missing suggestions',
-    )
   }
 
   const registerGenerate = (child) => {
@@ -414,9 +432,13 @@ function apply(ctx, config) {
             const key = typeof body?.sessionId === 'string' && typeof body?.turn === 'number'
               ? prefetchKey(body.sessionId, body.turn)
               : ''
+            let session
+            if (typeof body?.sessionId === 'string') {
+              try { session = ctx.get('sessions')?.get?.(body.sessionId) } catch {}
+            }
             const result = key !== '' && prefetched.has(key)
               ? await prefetched.get(key)
-              : await generateActions(ctx, body)
+              : await generateActions(ctx, body, session)
             return new Response(JSON.stringify(result), {
               status: 200,
               headers: { 'content-type': 'application/json' },
@@ -428,12 +450,23 @@ function apply(ctx, config) {
     return true
   }
 
+  let routeReady = false
   if (auto === true) {
-    try {
-      if (registerGenerate(ctx) && fallback === 'generic') registerPrefetch(ctx)
-    } catch {
-      /* 补生成不是关键路径：注册失败也不能影响工具与卡片。 */
-    }
+    try { routeReady = registerGenerate(ctx) } catch {}
+  }
+  /* 始终跟踪事件：turn 文本用于补生成，lastAssistant 用于 concludeTurn 判定；
+     这样 turn/end 和工具执行路径都不必同步读取整份 Session 日志。 */
+  if (typeof ctx.on === 'function') {
+    ctx.effect(
+      () => ctx.on('session/event', (session, event) => {
+        let info
+        try { info = trackTurnEvent(session, event) } catch {}
+        if (!(auto === true && fallback === 'generic' && routeReady)) return
+        if (event?.type !== 'turn/end' || event.data?.reason?.kind !== 'completed') return
+        try { schedulePrefetch(session, event.data?.turn, info) } catch {}
+      }),
+      'dsh-next-move: session events',
+    )
   }
 }
 

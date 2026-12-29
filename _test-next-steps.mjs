@@ -393,6 +393,47 @@ if (previousFetch === undefined) delete window.fetch
   console.log('OK  DSH 0.4 ChatNode 形状：tool-call.data.root.content 里的 payload 可被识别')
 }
 
+// 15b) 新载体：UI 数据从模型上下文移到 tool/result.meta；非建议工具节点按名称直接跳过
+{
+  const snapMeta = {
+    order: ['meta-tool', 'other-tool'],
+    nodes: new Map([
+      ['meta-tool', {
+        kind: 'tool-call',
+        anchorSeq: 170,
+        data: { root: {
+          kind: 'tool-result', callId: 'call-meta', name: 'suggest_next_steps',
+          content: [{ type: 'text', text: 'Suggestions are visible to the user under your reply.' }],
+          meta: {
+            marker: MARKER, rev: 't', mode: 'latest', fallback: 'generic', auto: false,
+            actions: [{ angle: 'standard', label: 'meta 载体' }],
+          },
+          subCalls: [],
+        } },
+      }],
+      ['other-tool', {
+        kind: 'tool-call',
+        anchorSeq: 180,
+        data: { root: {
+          kind: 'tool-result', callId: 'call-other', name: 'read_file',
+          /* 即使普通工具文本里刚好出现 marker 字样，也不能被当成建议数据 */
+          content: [{ type: 'text', text: MARKER + '\n' + JSON.stringify({ mode: 'latest', actions: [{ angle: 'standard', label: '误认' }] }) }],
+          meta: null,
+          subCalls: [],
+        } },
+      }],
+    ]),
+  }
+  const tree = settled({
+    sessionId: 'meta-shape',
+    seq: 190,
+    turn: { turn: 6, start: { seq: 100 }, end: { seq: 200 } },
+    useChat: (sel) => sel(snapMeta),
+  })
+  assert.deepEqual(labelsOf(tree).map((x) => x.label), ['meta 载体'], '必须从 tool/result.meta 读取 UI 数据，且跳过其他工具节点')
+  console.log('OK  tool/result.meta 新载体：模型可见文本不再带 UI JSON，普通工具节点不会被误认')
+}
+
 // 16) DSH 0.4 的 turn-tail owner.seq 是最后一条正文的 seq，不是 turn/end；
 //     模型先写正文、再调用 suggest_next_steps 时，结果落在正文之后，仍必须归入本轮。
 {

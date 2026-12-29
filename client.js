@@ -67,6 +67,31 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** New carrier: the host persists UI data on tool/result.meta, outside model context. */
+    function parseMetaPayload(meta) {
+      if (meta === null || typeof meta !== 'object' || Array.isArray(meta)) return null
+      if (meta.marker !== MARKER || !Array.isArray(meta.actions)) return null
+      const fallback = meta.fallback === 'none' || meta.fallback === 'stale' ? meta.fallback : 'generic'
+      lastFallback = fallback
+      lastAuto = meta.auto !== false
+      if (meta.actions.length === 0) return null
+      return { actions: meta.actions, mode: meta.mode === 'all' ? 'all' : 'latest', fallback }
+    }
+
+    /** Read one tool-call node: metadata first, legacy model-visible marker as fallback. */
+    function payloadFromToolNode(node) {
+      const root = node?.data?.root
+      if (root !== null && typeof root === 'object') {
+        const toolName = typeof root.name === 'string'
+          ? root.name
+          : typeof root.call?.name === 'string' ? root.call.name : ''
+        if (toolName !== '' && toolName !== 'suggest_next_steps') return null
+        const fromMeta = parseMetaPayload(root.meta)
+        if (fromMeta !== null) return fromMeta
+      }
+      return findPayload(node, { steps: 1500 })
+    }
+
     /**
      * 在一个 chat 节点里找我们的数据段。
      *
@@ -259,6 +284,13 @@ window.__ModuleLoader__.load({
      */
     function isAutomatedTurn(store, order, startSeq, endSeq, turnNumber) {
       if (store === null || store === undefined || !Array.isArray(order)) return false
+      /* Real ChatNodes carry `location.turn.turn`; buildIndex folds every node once
+         per snapshot into this map so each turn tail is an O(1) lookup instead of
+         rescanning the whole session order for every rendered tail. */
+      if (indexCache.store === store && indexCache.order === order && typeof turnNumber === 'number') {
+        const info = indexCache.automatedByTurn.get(turnNumber)
+        if (info !== undefined) return !info.hasHuman && (info.hasTrigger || info.hasContext)
+      }
       const hasRange = typeof startSeq === 'number' && typeof endSeq === 'number'
       const hasTurn = typeof turnNumber === 'number'
       if (!hasRange && !hasTurn) return false
@@ -286,12 +318,26 @@ window.__ModuleLoader__.load({
     const payloadByNode = new WeakMap()
 
     /** 会话节点快照 → 有序的 [{ seq, payload }]；同一个快照只算一次。 */
-    let indexCache = { store: null, order: null, list: [] }
+    let indexCache = { store: null, order: null, list: [], automatedByTurn: new Map() }
     function buildIndex(store, order) {
       // 缓存键必须同时带上 order：节点店可能是同一个对象而顺序数组换了新的，
       // 只看 store 会把上一轮的结果一直复用下去——正是这次要防的那类 bug。
       if (indexCache.store === store && indexCache.order === order && store !== null) return indexCache.list
       const list = []
+      const automatedByTurn = new Map()
+      const noteTurn = (node) => {
+        const location = node?.location
+        const turn = (location?.kind === 'turn' || location?.kind === 'step') ? location.turn?.turn : undefined
+        if (typeof turn !== 'number') return
+        let info = automatedByTurn.get(turn)
+        if (info === undefined) {
+          info = { hasHuman: false, hasTrigger: false, hasContext: false }
+          automatedByTurn.set(turn, info)
+        }
+        if (node.kind === 'user' || node.kind === 'steering') info.hasHuman = true
+        else if (node.kind === 'turn-trigger') info.hasTrigger = true
+        else if (node.kind === 'context') info.hasContext = true
+      }
       if (store !== null && store !== undefined && Array.isArray(order)) {
         const read = typeof store.get === 'function' ? (key) => store.get(key) : (key) => store[key]
         for (const key of order) {
@@ -302,20 +348,23 @@ window.__ModuleLoader__.load({
             continue
           }
           if (node === null || node === undefined) continue
+          noteTurn(node)
           // 只有工具调用节点可能带着我们的数据段；其余节点直接跳过，长会话才不卡。
           const kind = typeof node.kind === "string" ? node.kind : ""
           if (kind !== "" && kind !== "tool-call") continue
           let payload = payloadByNode.get(node)
           if (payload === undefined) {
-            payload = findPayload(node, { steps: 1500 })
-            if (payload !== null) payloadByNode.set(node, payload)
+            payload = payloadFromToolNode(node)
+            /* Cache negative results too: immutable non-suggestion nodes must not be
+               deep-searched again on every later snapshot. */
+            payloadByNode.set(node, payload)
           }
           if (payload === null) continue
           list.push({ seq: nodeSeq(node), payload })
         }
       }
       list.sort((a, b) => (a.seq ?? -1) - (b.seq ?? -1))
-      indexCache = { store: store ?? null, order: order ?? null, list }
+      indexCache = { store: store ?? null, order: order ?? null, list, automatedByTurn }
       return list
     }
 
@@ -431,7 +480,11 @@ window.__ModuleLoader__.load({
     function Capture(props) {
       const payload = React.useMemo(() => {
         try {
-          return findPayload(props.block, { steps: 600 })
+          const block = props.block
+          const fromMeta = parseMetaPayload(block?.meta)
+            ?? parseMetaPayload(block?.data?.root?.meta)
+            ?? parseMetaPayload(block?.root?.meta)
+          return fromMeta !== null ? fromMeta : findPayload(block, { steps: 600 })
         } catch {
           return null
         }

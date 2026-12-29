@@ -62,7 +62,7 @@ dsh plugin add dsh-next-move
 
 即便如此，**模型仍有可能漏掉某一轮**。漏掉时按 `fallback` 配置兜底（只作用于最新一轮，历史轮次不会借上一轮的建议）：
 
-- `generic`（默认）：先让宿主用当前默认模型补生成一次建议（`auto: true` 时；走 `llm.stream`，最多 200 token、temperature 0、8 秒超时）。宿主在每轮 `turn/end` 后直接从 Session 日志取最后一条可见 assistant 正文（最多 1600 字）和最后一条用户消息（最多 800 字）提前生成并按“会话 + 轮次”缓存；客户端请求时命中这份结果，不依赖会话页面当时是否挂载，也不重复调用模型。生成失败或 `auto: false` 时显示四条“通用建议”，界面会明确标注“通用建议（本轮模型未给）”，不会伪装成模型给的。
+- `generic`（默认）：先让宿主补生成一次建议（`auto: true` 时；走 `llm.stream`，最多 200 token、temperature 0、8 秒超时）。模型优先取当前会话的 `modelSelection` 投影（`next`，取不到用 `lastUsed`），会话没有模型选择时才回落到全局默认模型。宿主通过 `session/event` 增量收集每轮最后一条可见 assistant 正文（最多 1600 字）和最后一条用户消息（最多 800 字），在 `turn/end` 后提前生成并按“会话 + 轮次”缓存，不再每轮同步读取整份 Session 日志；客户端请求时命中这份结果，不依赖会话页面当时是否挂载，也不重复调用模型。生成失败或 `auto: false` 时显示四条“通用建议”，界面会明确标注“通用建议（本轮模型未给）”，不会伪装成模型给的。
 - `stale`：显示上一轮的建议并标注“上轮建议”，不调用补生成。
 - `none`：本轮留空，不调用补生成。
 
@@ -74,12 +74,12 @@ dsh plugin add dsh-next-move
 
 ## 原理与兼容
 
-- **Host 半**：注册 `suggest_next_steps` 工具，负责清洗（按立场去重、只留一个推荐、推荐置顶、`stop` 沉底、截断到上限），把算好的结果随工具结果一起交给客户端。
+- **Host 半**：注册 `suggest_next_steps` 工具，负责清洗（按立场去重、只留一个推荐、推荐置顶、`stop` 沉底、截断到上限）。模型可见的工具结果只保留一条简短提示；给客户端的建议数据通过 `output.presentationMeta` 写入 `tool/result.meta`，不进入模型上下文，同时随 Session 日志持久化、可重放。旧会话里的 `dsh-next-move/v1` 文本 marker 仍可识别。
 - **不重复收尾**：当最新一条 assistant 消息已经有非空正文、且 `suggest_next_steps` 是这条消息里唯一的工具调用时，Host 调用 DSH 的 `exec.concludeTurn()`，本轮直接完成，不再请求第二次模型回复。模型仍可沿用「先调用工具、再写正文」：此时不结束本轮，工具结果会让模型补写正文且本轮不要再次调用。与其他工具同批、没有有效条目、旧宿主没有该 API、或取不到会话时也安全降级，避免空回答、误截断其他工具结果或报错。
-- **Client 半**：注册 `conversation.chat.turnTail` 渲染卡片，并用 `tool.call.toolview`（key `suggest_next_steps`）接管工具调用行、顺手采集一份兜底载荷；用宿主给的 `turn.start.seq` / `turn.end.seq` 定位本轮的工具结果。节点内部形状不是公开契约，所以按「数据段前缀」深搜而不是写死路径；万一认不出来，降级到采集器，且仍然只挂最新一轮。
+- **Client 半**：注册 `conversation.chat.turnTail` 渲染卡片，并用 `tool.call.toolview`（key `suggest_next_steps`）接管工具调用行、顺手采集一份兜底载荷；优先直接从 `tool/result.meta` 读 UI 数据，旧会话才回落到文本前缀深搜。用宿主给的 `turn.start.seq` / `turn.end.seq` 定位本轮的工具结果；按快照单遍建立 payload 与自动轮次索引（payload 命中/未命中都缓存，普通工具节点按名称预过滤），避免长会话每个轮次重复扫描全部节点。万一认不出来仍降级到采集器，且只挂最新一轮。
 - **DSH 0.4 轮次边界**：DSH 0.4 的轮次尾部 `props.seq` 是收尾正文的消息序号，而 `suggest_next_steps` 常在正文之后调用；因此本轮结束边界优先取 `turn.end.seq`，仅旧宿主缺少该字段时才回落到 `props.seq`。这修复了正文之后调用工具时建议被漏认、退回自动生成的问题（0.1.32）。
 - **零依赖**：不 import 任何 `@deepseek-ai/*` 包（本地目录安装时那些包解析不到），工具用明文 JSON Schema 直接注册。
-- 声明 `engines.dsh >= 0.2.2-rc.1 <0.5.0-0`；当前 0.1.33 在 `0.4.0-rc.1` 上验证。
+- 声明 `engines.dsh >= 0.2.2-rc.1 <0.5.0-0`；当前 0.1.34 在 `0.4.0-rc.1` 与 `0.4.0-rc.2` 上验证。
 
 ## 重启后为什么还能看到
 
@@ -91,7 +91,7 @@ dsh plugin add dsh-next-move
 
 ## 已知限制
 
-- 工具结果里那段给客户端读的 JSON（前缀 `dsh-next-move/v1`）也会进入模型上下文，每次约几百 token。改用 host 的 session projection + `wire.view` 可以消掉，但目前没做。
+- 0.1.34 起客户端 UI 数据已移到 `tool/result.meta`，不再进入模型上下文；旧会话的历史 marker 文本只作为兼容读取路径。
 - 如果宿主某轮没有提供 `turn.start.seq`，按轮定位会退化成"截至本轮"——那种情况下，某一轮没调用工具时可能沿用上一轮的建议。
 - 客户端不导出 `Config`，配置项不做 schema 校验，取值时按默认值兜底。
 
@@ -125,6 +125,8 @@ Suggestions are **projected per turn**: each turn tail reads only its own turn's
 
 Interaction: click sends the text as your message; **Shift+click** only fills the composer; buttons disable after a click; failures are shown, never swallowed.
 
+Since 0.1.34 the UI suggestion payload is stored in `tool/result.meta` via the tool output's `presentationMeta` (the model-visible result contains only a short notice, keeping suggestion JSON out of model context); legacy marker text in older sessions is still recognized. Fallback generation uses the session's current `modelSelection` projection before falling back to the global default model, and the host tracks turn context incrementally from `session/event` instead of reading the full Session log at every `turn/end`. The client builds its payload index and automated-turn index in one snapshot pass, caches misses, and prefilters non-suggestion tool nodes by name.
+
 ### Configuration
 
 In the profile's `cordis.patch.yml`, on this plugin's row:
@@ -139,7 +141,7 @@ In the profile's `cordis.patch.yml`, on this plugin's row:
     auto: true         # true = ask the host to generate once when the model skips the call (default); false = no generation
 ```
 
-Suggestions come from the turn's own tool call. With `prompt: always` (order 10250) the model is asked to call `suggest_next_steps` at the end of every reply and only after all work for the turn is complete. The call may come after the reply prose or before it; the Host only concludes the turn when the reply text is already present and the call is the only tool call in that message, so a call-first step still gets its final reply and a call-after-prose step does not get a duplicate one. If a turn still has no call, the newest turn falls back according to `fallback`: `generic` shows four explicitly labelled generic suggestions (after one small host-side generation when `auto` is true), `stale` reuses the previous turn's suggestions and labels them, and `none` leaves the turn blank. Auto-generation reads the last visible assistant reply of the turn (up to 1600 characters) and the last user message (up to 800), not a long-string heuristic. Fallbacks never apply to historical turns.
+Suggestions come from the turn's own tool call. With `prompt: always` (order 10250) the model is asked to call `suggest_next_steps` at the end of every reply and only after all work for the turn is complete. The call may come after the reply prose or before it; the Host only concludes the turn when the reply text is already present and the call is the only tool call in that message, so a call-first step still gets its final reply and a call-after-prose step does not get a duplicate one. If a turn still has no call, the newest turn falls back according to `fallback`: `generic` shows four explicitly labelled generic suggestions (after one small host-side generation when `auto` is true), `stale` reuses the previous turn's suggestions and labels them, and `none` leaves the turn blank. Auto-generation prefers the session's current model (`modelSelection` projection, then the global default) and reads the last visible assistant reply of the turn (up to 1600 characters) and the last user message (up to 800), not a long-string heuristic. Fallbacks never apply to historical turns.
 
 When the latest assistant message already has visible text and `suggest_next_steps` is its only tool call, the Host calls DSH's `exec.concludeTurn()` so the turn completes without another model request. Tool-only calls without reply text, mixed tool batches, empty/invalid actions and older hosts without that API do not conclude the turn, avoiding empty answers or cutting off other tools.
 
@@ -147,4 +149,4 @@ If a tool result carries an empty or entirely invalid `actions` list, the client
 
 Turns not started by a human show no suggestions and never request auto-generation (since 0.1.33). DSH renders real user input as `user` / `steering` nodes, and any new turn opened by a non-user message (meow-memory reflection/dream, scheduled tasks, retries, etc.) as a `turn-trigger` (some legacy or injected paths may present it as `context`). The rule looks only at that structural distinction, not at a plugin name or a `source.kind` prefix. This keeps `history: latest` from placing generic suggestions on background turns and from letting meow-memory's fold card swallow them; `history: latest` also ignores those turns when choosing the newest one, so after a background task the previous real reply keeps its suggestion card.
 
-Requires DSH `>= 0.2.2-rc.1 <0.5.0-0`; version 0.1.33 is verified on `0.4.0-rc.1`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.
+Requires DSH `>= 0.2.2-rc.1 <0.5.0-0`; version 0.1.34 is verified on `0.4.0-rc.1` and `0.4.0-rc.2`. Zero dependencies. Only one plugin that adds rows to the turn tail should be enabled at a time. MIT.
